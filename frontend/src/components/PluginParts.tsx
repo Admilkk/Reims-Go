@@ -1,14 +1,31 @@
 import {
   Activity, BadgeCheck, Binary, Clipboard, Code2, Files, Globe,
-  Keyboard, Monitor, PanelsTopLeft, Search, ShieldCheck, Users,
+  Keyboard, Monitor, PanelsTopLeft, Search, ShieldAlert, ShieldCheck, Users,
 } from 'lucide-react'
 import React from 'react'
 import '../i18n/domains/plugins.gen'
-import { I18nKey, t } from '../i18n'
-import { Locale } from '../types'
+import { I18nKey, locText, t } from '../i18n'
+import { Locale, PluginInfo, ScanReport } from '../types'
 import { Tip } from '../ui/controls'
 
 export { PluginAppIcon, resolvePluginVisual, type PluginVisual, type PluginVisualSource } from './PluginAppIcon'
+
+/** Selects the accurate high-risk warning notice for a plugin (L3 native vs ui:script). */
+export function resolvePluginApprovalNotice(
+  plugin: Pick<PluginInfo, 'tier' | 'permissions'>,
+  report: Pick<ScanReport, 'native_exec_notice'> | null | undefined,
+  locale: Locale,
+): string {
+  if (plugin.tier === 'L3') {
+    return report?.native_exec_notice
+      ? locText(report.native_exec_notice, locale, t(locale, 'pluginApproveL3Warn'))
+      : t(locale, 'pluginApproveL3Warn')
+  }
+  if ((plugin.permissions ?? []).some((p) => p.name === 'ui:script')) {
+    return t(locale, 'pluginApproveUIScriptWarn')
+  }
+  return ''
+}
 
 /** Publisher + trust-tier mark shared by Installed rows and Market cards. */
 export const PluginTrustBadge: React.FC<{
@@ -78,5 +95,88 @@ export const RiskList: React.FC<{ locale: Locale; risks?: string[] }> = ({ local
         </li>
       ))}
     </ul>
+  )
+}
+
+/** High-risk approval disclosure shared by Installed approval and Market enable flows. */
+export const PluginApprovalBody: React.FC<{
+  locale: Locale
+  plugin: PluginInfo
+  report?: ScanReport | null
+}> = ({ locale, plugin, report }) => {
+  const tr = (k: I18nKey, v?: Record<string, string | number>) => t(locale, k, v)
+  const warnText = resolvePluginApprovalNotice(plugin, report, locale)
+  return (
+    <>
+      {warnText && (
+        <div className="notice notice-warn">
+          <span className="notice-main">
+            <ShieldAlert size={15} className="notice-icon" aria-hidden="true" />
+            <span>{warnText}</span>
+          </span>
+        </div>
+      )}
+      <RiskList locale={locale} risks={plugin.risks} />
+      <div className="list">
+        <div className="row">
+          <div className="row-main">
+            <div className="row-title">{tr('pluginPublisherLicense')}</div>
+            <div className="row-sub">{plugin.publisher || '—'} · {plugin.license || '—'}</div>
+          </div>
+        </div>
+        {plugin.entry_path && (
+          <div className="row">
+            <div className="row-main">
+              <div className="row-title">{tr('pluginEntryPath')}</div>
+              <div className="row-sub mono selectable">{plugin.entry_path}</div>
+            </div>
+          </div>
+        )}
+        {plugin.entry_hash && (
+          <div className="row">
+            <div className="row-main">
+              <div className="row-title">SHA-256</div>
+              <div className="row-sub mono selectable">{plugin.entry_hash}</div>
+            </div>
+          </div>
+        )}
+        <div className="row">
+          <div className="row-main">
+            <div className="row-title">{tr('pluginRequestedPerms')}</div>
+            <div className="row-sub mono">
+              {(plugin.permissions ?? []).length > 0
+                ? (plugin.permissions ?? []).map((p) => `${p.name} (${p.level})`).join(', ')
+                : '—'}
+            </div>
+          </div>
+        </div>
+      </div>
+      {(report?.capabilities?.length ?? 0) > 0 && (
+        <div className="plugin-scan-section">
+          <div className="plugin-scan-section-title">{tr('pluginScanCapabilitiesSection')}</div>
+          <div className="list">
+            {report!.capabilities!.map((c) => (
+              <div className="row" key={c.id}>
+                <div className="row-main">
+                  <div className="row-title">
+                    <span className={`badge rg-p-badge${c.level === 'high' ? ' badge-warn' : ''}`}>{c.level.toUpperCase()}</span>
+                    <span>{locText(c.title, locale, c.id)}</span>
+                  </div>
+                  <div className="row-sub">{locText(c.summary, locale, '')}</div>
+                  {(c.examples?.length ?? 0) > 0 && (
+                    <div className="plugin-scan-examples mono">
+                      {c.examples!.map((ex, i) => <div key={i}>· {ex}</div>)}
+                      {(c.extra_count ?? 0) > 0 && (
+                        <div className="muted">· {tr('pluginScanMoreItems', { count: c.extra_count! })}</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
   )
 }

@@ -651,6 +651,7 @@ export type I18nKey =
   | "pluginApproveConfirm"
   | "pluginApproveL3Warn"
   | "pluginApproveTitle"
+  | "pluginApproveUIScriptWarn"
   | "pluginBuiltinSection"
   | "pluginColorSchemes"
   | "pluginColorSchemesHint"

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Nwflower/reims-go/internal/downloader"
@@ -104,55 +105,89 @@ func ExpectedSum(ctx context.Context, client *http.Client, sumsURL, name string)
 	return "", fmt.Errorf("%s has no entry for %s", SumsAsset, name)
 }
 
+// ResumeOptions configures security and streaming safeguards for a resumable download.
+type ResumeOptions struct {
+	// BypassDownloader skips any registered downloader plugin and always uses
+	// the caller-supplied http.Client (preserving custom CheckRedirect and proxy rules).
+	BypassDownloader bool
+	// MaxBytes caps total downloaded bytes on disk (<= 0 disables the cap).
+	MaxBytes int64
+	// StallTimeout aborts the download when no bytes arrive for this duration
+	// (<= 0 disables per-read stall detection).
+	StallTimeout time.Duration
+}
+
 // Resume downloads url to final, continuing a "<final>.part" left by an earlier
 // attempt, and keeps the result only when its SHA-256 is want. A final file
 // that already matches is returned without downloading. size is the expected
 // length (0 when unknown) and only feeds progress.
 func Resume(ctx context.Context, client *http.Client, url, final string, size int64, want string, onProgress Progress) (string, error) {
+	return resumeWithOptions(ctx, client, url, final, size, want, onProgress, ResumeOptions{})
+}
+
+// ResumeDirect behaves like Resume, always using client directly (never
+// delegating to activeDownloader plugins) and enforcing opts.MaxBytes and
+// opts.StallTimeout.
+func ResumeDirect(ctx context.Context, client *http.Client, url, final string, size int64, want string, onProgress Progress, opts ResumeOptions) (string, error) {
+	opts.BypassDownloader = true
+	return resumeWithOptions(ctx, client, url, final, size, want, onProgress, opts)
+}
+
+func resumeWithOptions(ctx context.Context, client *http.Client, url, final string, size int64, want string, onProgress Progress, opts ResumeOptions) (string, error) {
 	if onProgress == nil {
 		onProgress = func(int64, int64) {}
 	}
 	name := filepath.Base(final)
-	if got, err := FileSHA256(final); err == nil && strings.EqualFold(got, want) {
-		onProgress(size, size)
-		return final, nil
+	if st, err := os.Stat(final); err == nil && (opts.MaxBytes <= 0 || st.Size() <= opts.MaxBytes) {
+		if got, herr := FileSHA256(final); herr == nil && strings.EqualFold(got, want) {
+			onProgress(size, size)
+			return final, nil
+		}
 	}
 	part := final + ".part"
 
-	// Try the active downloader plugin first (fail-open to single-stream below).
-	if prov := activeDownloader(); prov != nil {
-		err := prov.Download(ctx, downloader.Request{
-			URL:            url,
-			DestPath:       part,
-			ExpectedSize:   size,
-			ExpectedSHA256: want,
-			Resume:         true,
-		}, func(p downloader.Progress) {
-			onProgress(p.Done, p.Total)
-		})
-		if err == nil {
-			if got, herr := FileSHA256(part); herr == nil && strings.EqualFold(got, want) {
-				if rerr := os.Rename(part, final); rerr != nil {
-					return "", rerr
+	// Try the active downloader plugin first unless bypassed for security-sensitive paths.
+	if !opts.BypassDownloader {
+		if prov := activeDownloader(); prov != nil {
+			err := prov.Download(ctx, downloader.Request{
+				URL:            url,
+				DestPath:       part,
+				ExpectedSize:   size,
+				ExpectedSHA256: want,
+				Resume:         true,
+			}, func(p downloader.Progress) {
+				onProgress(p.Done, p.Total)
+			})
+			if err == nil {
+				if got, herr := FileSHA256(part); herr == nil && strings.EqualFold(got, want) {
+					if rerr := os.Rename(part, final); rerr != nil {
+						return "", rerr
+					}
+					return final, nil
 				}
-				return final, nil
 			}
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			// Clean up any partial multi-range file before single-stream fallback so
+			// sequential append doesn't concatenate onto sparse holes.
+			_ = os.Remove(part)
 		}
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		// Clean up any partial multi-range file before single-stream fallback so
-		// sequential append doesn't concatenate onto sparse holes.
-		_ = os.Remove(part)
 	}
 
 	for attempt := 0; ; attempt++ {
 		var have int64
 		if st, err := os.Stat(part); err == nil {
-			have = st.Size()
+			if opts.MaxBytes > 0 && st.Size() > opts.MaxBytes {
+				_ = os.Remove(part)
+			} else {
+				have = st.Size()
+			}
 		}
-		req, err := NewRequest(ctx, url)
+		reqCtx, cancelReq := context.WithCancel(ctx)
+		req, err := NewRequest(reqCtx, url)
 		if err != nil {
+			cancelReq()
 			return "", err
 		}
 		if have > 0 {
@@ -160,6 +195,7 @@ func Resume(ctx context.Context, client *http.Client, url, final string, size in
 		}
 		resp, err := clientOr(client).Do(req)
 		if err != nil {
+			cancelReq()
 			return "", fmt.Errorf("download %s: %w", name, err)
 		}
 
@@ -172,6 +208,7 @@ func Resume(ctx context.Context, client *http.Client, url, final string, size in
 			flags |= os.O_TRUNC
 		case http.StatusRequestedRangeNotSatisfiable:
 			resp.Body.Close()
+			cancelReq()
 			os.Remove(part)
 			if attempt > 0 {
 				return "", fmt.Errorf("download %s: HTTP 416", name)
@@ -179,14 +216,22 @@ func Resume(ctx context.Context, client *http.Client, url, final string, size in
 			continue
 		default:
 			resp.Body.Close()
+			cancelReq()
 			return "", fmt.Errorf("download %s: HTTP %d", name, resp.StatusCode)
+		}
+		if opts.MaxBytes > 0 && resp.ContentLength > 0 && have+resp.ContentLength > opts.MaxBytes {
+			resp.Body.Close()
+			cancelReq()
+			_ = os.Remove(part)
+			return "", fmt.Errorf("download %s: content length %d exceeds %d byte limit", name, have+resp.ContentLength, opts.MaxBytes)
 		}
 		total := size
 		if total <= 0 && resp.ContentLength > 0 {
 			total = have + resp.ContentLength
 		}
-		err = copyBody(resp.Body, part, flags, have, total, name, onProgress)
+		err = copyBody(resp.Body, cancelReq, part, flags, have, total, opts.MaxBytes, opts.StallTimeout, name, onProgress)
 		resp.Body.Close()
+		cancelReq()
 		if err != nil {
 			return "", err
 		}
@@ -207,10 +252,21 @@ func Resume(ctx context.Context, client *http.Client, url, final string, size in
 	return final, nil
 }
 
-func copyBody(body io.Reader, part string, flags int, have, total int64, name string, onProgress Progress) error {
+func copyBody(body io.Reader, cancelReq context.CancelFunc, part string, flags int, have, total, maxBytes int64, stallTimeout time.Duration, name string, onProgress Progress) error {
 	f, err := os.OpenFile(part, flags, 0o644)
 	if err != nil {
 		return err
+	}
+	var (
+		stalled atomic.Bool
+		timer   *time.Timer
+	)
+	if stallTimeout > 0 && cancelReq != nil {
+		timer = time.AfterFunc(stallTimeout, func() {
+			stalled.Store(true)
+			cancelReq()
+		})
+		defer timer.Stop()
 	}
 	done := have
 	onProgress(done, total)
@@ -219,6 +275,14 @@ func copyBody(body io.Reader, part string, flags int, have, total int64, name st
 	for {
 		n, rerr := body.Read(buf)
 		if n > 0 {
+			if timer != nil {
+				timer.Reset(stallTimeout)
+			}
+			if maxBytes > 0 && done+int64(n) > maxBytes {
+				f.Close()
+				_ = os.Remove(part)
+				return fmt.Errorf("download %s: exceeds %d byte limit", name, maxBytes)
+			}
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				f.Close()
 				return werr
@@ -234,6 +298,9 @@ func copyBody(body io.Reader, part string, flags int, have, total int64, name st
 		}
 		if rerr != nil {
 			f.Close()
+			if stalled.Load() {
+				return fmt.Errorf("download %s: stalled for %s", name, stallTimeout)
+			}
 			return fmt.Errorf("download %s: %w", name, rerr) // .part kept for resume
 		}
 	}

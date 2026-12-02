@@ -941,6 +941,7 @@ button.status-issue + .status-metric { margin-left: 6px; }
 .dialog-title { font-size: var(--fs-16); font-weight: var(--fw-strong); letter-spacing: -0.01em; text-wrap: balance; }
 .dialog-desc { font-size: var(--fs-13); color: var(--text-2); margin-top: 2px; overflow-wrap: anywhere; }
 .dialog-body { padding: 20px 22px; overflow-y: auto; overscroll-behavior: contain; flex: 1; display: flex; flex-direction: column; gap: var(--sp-4); }
+.dialog-body > * { flex-shrink: 0; }
 .dialog-foot { flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-2); padding: 12px 22px; border-top: 1px solid var(--border); }
 .dialog.sm .dialog-body { padding: 22px 22px 14px; gap: var(--sp-3); }
 .dialog.sm .dialog-foot { border-top: none; justify-content: flex-end; padding-top: 0; padding-bottom: 20px; }
@@ -1915,6 +1916,7 @@ button.status-issue + .status-metric { margin-left: 6px; }
 }
 .plugin-risk.is-high .plugin-risk-icon { background: var(--warn-soft); color: var(--warn-text); }
 .plugin-scan-section { display: flex; flex-direction: column; gap: 6px; }
+.plugin-scan-section > .list { flex-shrink: 0; }
 .plugin-scan-section-title { font-size: var(--fs-12); font-weight: var(--fw-strong); color: var(--text-2); }
 .plugin-scan-section-title.is-danger { color: var(--danger-text); }
 .plugin-scan-examples { margin-top: 4px; font-size: var(--fs-11); color: var(--text-2); display: flex; flex-direction: column; gap: 2px; }

@@ -804,6 +804,47 @@ func (r *Registry) Themes() []ThemeContribution {
 	return out
 }
 
+// PluginOwnsTheme reports whether pluginID declares or currently registers
+// themeID. Works even when external plugins are not activated (e.g. safe mode).
+func (r *Registry) PluginOwnsTheme(pluginID, themeID string) bool {
+	if pluginID == "" || themeID == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if th, ok := r.themes[themeID]; ok && th.PluginID == pluginID {
+		return true
+	}
+	if e, ok := r.entries[pluginID]; ok {
+		for _, th := range e.def.Manifest.Contributes.Themes {
+			if th.ID == themeID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ThemeOwner returns the plugin ID that registers or declares themeID, or "".
+func (r *Registry) ThemeOwner(themeID string) string {
+	if themeID == "" {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if th, ok := r.themes[themeID]; ok && th.PluginID != "" {
+		return th.PluginID
+	}
+	for pid, e := range r.entries {
+		for _, th := range e.def.Manifest.Contributes.Themes {
+			if th.ID == themeID {
+				return pid
+			}
+		}
+	}
+	return ""
+}
+
 func (r *Registry) RegisterUIScript(sc *Scope, us UIScriptContribution) {
 	if us.ID == "" {
 		return

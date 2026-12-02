@@ -584,7 +584,8 @@ export async function applyActiveTheme(
       activeUIScriptNotifier = notifyThemeSDKState
       activeUIScriptEventSink = emitThemeSDKEvent
       activeUIScriptURL = nextScriptURL
-    } catch {
+    } catch (e) {
+      console.warn('[theme] mount interactive theme script failed:', nextScriptURL, e)
       if (gen === applyGeneration) {
         // Fall back to the scriptless style/token theme.
         activeUIScriptCleanup = null

@@ -48,6 +48,7 @@ import {
   controllerLabel, formatBytes, formatDiskUsage, formatMemory, formatUptime, graphicsLabel,
   parseMemoryGB, pendingChangeText, resolveGuestLang, sshCommand,
 } from '../lib/format'
+import { hasVisibleDialog } from '../lib/dialogState'
 import { useVMStats } from '../lib/vmStats'
 import { DiskSnapshot, HostReport, Locale, PendingChange, PluginUIContributions, VMDetail, VMThumbnail } from '../types'
 import { api } from '../wails'
@@ -563,7 +564,7 @@ export const VMPage: React.FC<Props> = ({
             if (
               moreOpenedByPointer.current
               || morePointerClosed.current
-              || document.querySelector('[role="dialog"], [role="alertdialog"]')
+              || hasVisibleDialog()
             ) {
               e.preventDefault()
             }
@@ -1150,7 +1151,7 @@ export const VMPage: React.FC<Props> = ({
                             if (
                               sshOpenedByPointer.current
                               || sshPointerClosed.current
-                              || document.querySelector('[role="dialog"], [role="alertdialog"]')
+                              || hasVisibleDialog()
                             ) {
                               e.preventDefault()
                             }

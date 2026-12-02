@@ -2,6 +2,7 @@ import * as Menu from '@radix-ui/react-dropdown-menu'
 import { Check, PanelLeft } from 'lucide-react'
 import React, { useRef, useState } from 'react'
 import { I18nKey, localeDir, t } from '../i18n'
+import { hasVisibleDialog } from '../lib/dialogState'
 import { useVMStats } from '../lib/vmStats'
 import { Locale } from '../types'
 import { Tip } from '../ui/controls'
@@ -178,7 +179,7 @@ export const TitleMenus: React.FC<Props> = ({
               openRef.current !== null
               || openedByPointerRef.current
               || pointerClosedRef.current
-              || document.querySelector('[role="dialog"], [role="alertdialog"]')
+              || hasVisibleDialog()
             ) {
               e.preventDefault()
             }

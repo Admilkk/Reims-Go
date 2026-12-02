@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Nwflower/reims-go/internal/downloader"
 	"github.com/Nwflower/reims-go/internal/fetch"
 	"github.com/Nwflower/reims-go/internal/plugin"
 )
@@ -270,5 +271,233 @@ func TestMarketBrowseAndInstallGates(t *testing.T) {
 	}
 	if info.ID != "community.theme.mist" || info.Version != "1.1.0" || info.Source != plugin.SourceMarket {
 		t.Fatalf("unexpected installed info: %+v", info)
+	}
+}
+
+func TestCheckMarketCompatibilityUnified(t *testing.T) {
+	base := plugin.MarketEntry{
+		ID:      "community.theme.compat",
+		Version: "1.0.0",
+		Engines: plugin.Engines{PluginAPI: "^1.0.0", UIAPI: "^2.0.0", BridgeAPI: "^1.0.0", ReimsGo: ">=0.2.10"},
+	}
+	for _, plats := range [][]string{nil, {"*"}, {"any"}, {"ANY"}, {"windows-x64", "linux-x64", "darwin-arm64", "darwin-x64"}, {"windows/amd64", "linux/amd64", "darwin/arm64", "darwin/amd64"}} {
+		e := base
+		e.Platforms = plats
+		if ok, reason := plugin.CheckMarketCompatibility(e, "0.2.11"); !ok {
+			t.Fatalf("platforms=%v expected compatible, got: %s", plats, reason)
+		}
+	}
+	// Dev host builds skip engines.reims-go just like ValidateManifest.
+	if ok, reason := plugin.CheckMarketCompatibility(base, "dev"); !ok {
+		t.Fatalf("dev host expected compatible, got: %s", reason)
+	}
+	// Unsupported platform rejected.
+	badPlat := base
+	badPlat.Platforms = []string{"solaris-sparc"}
+	if ok, _ := plugin.CheckMarketCompatibility(badPlat, "0.2.11"); ok {
+		t.Fatal("expected unsupported platform to be incompatible")
+	}
+	// Incompatible bridgeApi rejected before download.
+	badBridge := base
+	badBridge.Engines.BridgeAPI = "^9.0.0"
+	if ok, reason := plugin.CheckMarketCompatibility(badBridge, "0.2.11"); ok || !strings.Contains(reason, "bridgeApi") {
+		t.Fatalf("expected bridgeApi incompatibility, got ok=%v reason=%q", ok, reason)
+	}
+}
+
+func TestMarketSecurityGatesSearchExtraAndConcurrentCache(t *testing.T) {
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/index.json":
+			idx := plugin.MarketIndex{
+				Schema:    1,
+				UpdatedAt: "2026-12-02T00:00:00Z",
+				Plugins: []plugin.MarketEntry{
+					{
+						ID:          "evil.theme.traversal",
+						Version:     "../../escape",
+						Channel:     "stable",
+						Kind:        "theme",
+						Trust:       plugin.TrustCommunity,
+						Name:        plugin.LocalizedText{EnUS: "Traversal"},
+						DownloadURL: srvURL + "/pkg.zip",
+						SHA256:      strings.Repeat("a", 64),
+					},
+					{
+						ID:          "evil.theme.spacesver",
+						Version:     " 1.0.0 ",
+						Channel:     "stable",
+						Kind:        "theme",
+						Trust:       plugin.TrustCommunity,
+						Name:        plugin.LocalizedText{EnUS: "Spaces Version"},
+						DownloadURL: srvURL + "/pkg.zip",
+						SHA256:      strings.Repeat("a", 64),
+					},
+					{
+						ID:          "evil.theme.oversize-body",
+						Version:     "1.0.0",
+						Channel:     "stable",
+						Kind:        "theme",
+						Trust:       plugin.TrustCommunity,
+						Name:        plugin.LocalizedText{EnUS: "Oversize Body"},
+						DownloadURL: srvURL + "/oversize.zip",
+						SHA256:      strings.Repeat("e", 64),
+						SizeBytes:   64,
+					},
+					{
+						ID:          "evil.theme.stall",
+						Version:     "1.0.0",
+						Channel:     "stable",
+						Kind:        "theme",
+						Trust:       plugin.TrustCommunity,
+						Name:        plugin.LocalizedText{EnUS: "Stall"},
+						DownloadURL: srvURL + "/stall.zip",
+						SHA256:      strings.Repeat("f", 64),
+						SizeBytes:   0,
+					},
+					{
+						ID:          "evil.theme.huge",
+						Version:     "1.0.0",
+						Channel:     "stable",
+						Kind:        "theme",
+						Trust:       plugin.TrustCommunity,
+						Name:        plugin.LocalizedText{EnUS: "Huge"},
+						DownloadURL: srvURL + "/pkg.zip",
+						SHA256:      strings.Repeat("b", 64),
+						SizeBytes:   1 << 30,
+					},
+					{
+						ID:          "evil.theme.downgrade",
+						Version:     "1.0.0",
+						Channel:     "stable",
+						Kind:        "theme",
+						Trust:       plugin.TrustCommunity,
+						Name:        plugin.LocalizedText{EnUS: "Downgrade"},
+						DownloadURL: srvURL + "/redirect-http",
+						SHA256:      strings.Repeat("c", 64),
+					},
+					{
+						ID:      "community.locale.ja",
+						Version: "1.0.0",
+						Channel: "stable",
+						Kind:    "locale",
+						Trust:   plugin.TrustCommunity,
+						Name: plugin.LocalizedText{
+							EnUS:  "Japanese Pack",
+							Extra: map[string]string{"ja-JP": "日本語パック"},
+						},
+						Description: plugin.LocalizedText{
+							EnUS:  "UI translation",
+							Extra: map[string]string{"ko-KR": "한국어 설명"},
+						},
+						DownloadURL: srvURL + "/pkg.zip",
+						SHA256:      strings.Repeat("d", 64),
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(idx)
+		case "/redirect-http":
+			http.Redirect(w, r, "http://example.com/downgraded.zip", http.StatusFound)
+		case "/oversize.zip":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Repeat("Z", 1024)))
+		case "/stall.zip":
+			fl, _ := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("slow"))
+			if fl != nil {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	mgr, err := plugin.NewManager(plugin.ManagerOptions{DataRoot: t.TempDir(), HostVersion: "0.2.11"})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	mc := plugin.NewMarketClient(plugin.MarketClientOptions{
+		Layout:                 mgr.Layout(),
+		HostVersion:            "0.2.11",
+		URLs:                   []string{srvURL + "/index.json"},
+		DownloadStallTimeout:   150 * time.Millisecond,
+		AllowInsecureLocalhost: true,
+	})
+
+	// Register default ParallelDownloader (matching desktop app startup) to
+	// prove market downloads bypass it and still enforce CheckRedirect & MaxBytes.
+	parallel := downloader.NewParallelDownloader(func() downloader.ParallelOptions {
+		return downloader.ParallelOptions{ID: "builtin.downloader.parallel", Connections: 2, ProxyMode: "direct"}
+	})
+	fetch.SetDefaultDownloader(func() downloader.Provider { return parallel })
+	t.Cleanup(func() { fetch.SetDefaultDownloader(nil) })
+
+	// 1. Path traversal or surrounding whitespace in entry.Version must be rejected.
+	if _, err := mc.InstallFromMarket(context.Background(), mgr, "evil.theme.traversal", plugin.MarketInstallOptions{}); err == nil || !strings.Contains(err.Error(), "invalid version") {
+		t.Fatalf("expected invalid version error for traversal, got: %v", err)
+	}
+	if _, err := mc.InstallFromMarket(context.Background(), mgr, "evil.theme.spacesver", plugin.MarketInstallOptions{}); err == nil || !strings.Contains(err.Error(), "invalid version") {
+		t.Fatalf("expected invalid version error for whitespace version, got: %v", err)
+	}
+
+	// 2. Oversized declared SizeBytes and oversized actual stream must both be rejected.
+	if _, err := mc.InstallFromMarket(context.Background(), mgr, "evil.theme.huge", plugin.MarketInstallOptions{}); err == nil || !strings.Contains(err.Error(), "invalid archive size") {
+		t.Fatalf("expected invalid archive size error, got: %v", err)
+	}
+	if _, err := mc.InstallFromMarket(context.Background(), mgr, "evil.theme.oversize-body", plugin.MarketInstallOptions{}); err == nil || !strings.Contains(err.Error(), "exceeds 64 byte limit") {
+		t.Fatalf("expected actual stream byte limit error, got: %v", err)
+	}
+
+	// 3. Stalled market stream aborts via DownloadStallTimeout.
+	if _, err := mc.InstallFromMarket(context.Background(), mgr, "evil.theme.stall", plugin.MarketInstallOptions{}); err == nil || !strings.Contains(err.Error(), "stalled") {
+		t.Fatalf("expected stalled error, got: %v", err)
+	}
+
+	// 4. Redirect to non-localhost plain HTTP must still be blocked even with ParallelDownloader active.
+	if _, err := mc.InstallFromMarket(context.Background(), mgr, "evil.theme.downgrade", plugin.MarketInstallOptions{}); err == nil || !strings.Contains(err.Error(), "only HTTPS") {
+		t.Fatalf("expected HTTPS-only redirect refusal with active ParallelDownloader, got: %v", err)
+	}
+
+	// 4. Market search matches localized Name.Extra and Description.Extra.
+	resName := mc.Browse(context.Background(), nil, plugin.MarketBrowseOptions{Query: "日本語"})
+	if len(resName.Items) != 1 || resName.Items[0].Entry.ID != "community.locale.ja" {
+		t.Fatalf("expected Name.Extra search match, got %+v", resName.Items)
+	}
+	resDesc := mc.Browse(context.Background(), nil, plugin.MarketBrowseOptions{Query: "한국어"})
+	if len(resDesc.Items) != 1 || resDesc.Items[0].Entry.ID != "community.locale.ja" {
+		t.Fatalf("expected Description.Extra search match, got %+v", resDesc.Items)
+	}
+
+	// 5. Concurrent force refreshes writing disk cache must not race or corrupt cache JSON.
+	done := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			_, src, stale, ferr := mc.LoadIndex(context.Background(), true)
+			if ferr != nil || src != "remote" || stale {
+				done <- ferr
+				return
+			}
+			done <- nil
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent LoadIndex error: %v", err)
+		}
+	}
+	raw, err := os.ReadFile(mgr.Layout().IndexCachePath())
+	if err != nil {
+		t.Fatalf("read disk cache: %v", err)
+	}
+	var cached plugin.MarketIndex
+	if err := json.Unmarshal(raw, &cached); err != nil || len(cached.Plugins) != 7 {
+		t.Fatalf("corrupted disk cache after concurrent writes: err=%v len=%d", err, len(cached.Plugins))
 	}
 }

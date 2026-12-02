@@ -12,13 +12,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Nwflower/reims-go/internal/fetch"
+	"github.com/Nwflower/reims-go/internal/netproxy"
 )
 
 //go:embed market_fallback.json
@@ -38,8 +38,9 @@ const (
 	// primary GitHub raw endpoint is unreachable or blocked.
 	DefaultMarketMirrorURL = "https://cdn.jsdelivr.net/gh/reims-go/plugins@dist/index.json"
 
-	defaultMarketCacheTTL = 10 * time.Minute
-	maxMarketIndexBytes   = 4 << 20 // 4 MiB ceiling for lightweight index.json
+	defaultMarketCacheTTL     = 10 * time.Minute
+	defaultMarketStallTimeout = 45 * time.Second
+	maxMarketIndexBytes       = 4 << 20 // 4 MiB ceiling for lightweight index.json
 )
 
 // MarketEntry describes one plugin published in the remote/embedded market index (§9).
@@ -165,6 +166,7 @@ type MarketClientOptions struct {
 	HTTPClient             *http.Client
 	DownloadClient         *http.Client
 	CacheTTL               time.Duration
+	DownloadStallTimeout   time.Duration
 	AllowInsecureLocalhost bool
 	// FirstParty marks URLs as the project's own index, whose trust levels
 	// carry over to installs. The built-in default URLs always are.
@@ -180,6 +182,7 @@ type MarketClient struct {
 	httpClient             *http.Client
 	downloadClient         *http.Client
 	cacheTTL               time.Duration
+	downloadStallTimeout   time.Duration
 	allowInsecureLocalhost bool
 	firstParty             bool
 
@@ -187,8 +190,13 @@ type MarketClient struct {
 	memIndex  *MarketIndex
 	memLoaded time.Time
 	// memFetched is true when memIndex came over the network in this
-	// session, not from the disk cache.
+	// session and is not stale.
 	memFetched bool
+	// memStale is true after the most recent remote fetch failed in this session.
+	memStale    bool
+	memFetchErr error
+
+	diskCacheMu sync.Mutex
 }
 
 // DefaultMarketURLs resolves market index URL(s) from REIMS_GO_PLUGIN_MARKET_URL
@@ -223,13 +231,30 @@ func NewMarketClient(opts MarketClientOptions) *MarketClient {
 	if ttl <= 0 {
 		ttl = defaultMarketCacheTTL
 	}
+	stallTimeout := opts.DownloadStallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = defaultMarketStallTimeout
+	}
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return validateMarketURL(req.URL.String(), opts.AllowInsecureLocalhost)
+	}
 	hc := opts.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 20 * time.Second}
+		hc = &http.Client{
+			Transport:     netproxy.NewTransport(),
+			Timeout:       20 * time.Second,
+			CheckRedirect: checkRedirect,
+		}
 	}
 	dc := opts.DownloadClient
 	if dc == nil {
-		dc = &http.Client{Timeout: 5 * time.Minute}
+		dc = &http.Client{
+			Transport:     netproxy.NewTransport(),
+			CheckRedirect: checkRedirect,
+		}
 	}
 	return &MarketClient{
 		layout:                 opts.Layout,
@@ -238,6 +263,7 @@ func NewMarketClient(opts MarketClientOptions) *MarketClient {
 		httpClient:             hc,
 		downloadClient:         dc,
 		cacheTTL:               ttl,
+		downloadStallTimeout:   stallTimeout,
 		allowInsecureLocalhost: opts.AllowInsecureLocalhost,
 		firstParty:             opts.FirstParty || isDefaultMarketURLs(urls),
 	}
@@ -248,7 +274,7 @@ func NewMarketClient(opts MarketClientOptions) *MarketClient {
 func (c *MarketClient) LoadIndex(ctx context.Context, forceRefresh bool) (idx MarketIndex, source string, stale bool, fetchErr error) {
 	if !forceRefresh {
 		c.mu.RLock()
-		if c.memIndex != nil && time.Since(c.memLoaded) < c.cacheTTL {
+		if c.memIndex != nil && !c.memStale && time.Since(c.memLoaded) < c.cacheTTL {
 			cp := cloneMarketIndex(*c.memIndex)
 			c.mu.RUnlock()
 			return cp, "cache", false, nil
@@ -258,7 +284,7 @@ func (c *MarketClient) LoadIndex(ctx context.Context, forceRefresh bool) (idx Ma
 
 	if len(c.urls) == 0 {
 		if disk, err := c.readDiskCache(); err == nil {
-			c.storeMem(disk, false)
+			c.storeMem(disk, false, false, nil)
 			return disk, "cache", false, nil
 		}
 		return cloneMarketIndex(EmbeddedFallbackMarketIndex), "fallback", false, nil
@@ -268,7 +294,7 @@ func (c *MarketClient) LoadIndex(ctx context.Context, forceRefresh bool) (idx Ma
 	for _, u := range c.urls {
 		fetched, err := c.fetchRemoteIndex(ctx, u)
 		if err == nil {
-			c.storeMem(fetched, true)
+			c.storeMem(fetched, true, false, nil)
 			_ = c.writeDiskCache(fetched)
 			return fetched, "remote", false, nil
 		}
@@ -277,16 +303,22 @@ func (c *MarketClient) LoadIndex(ctx context.Context, forceRefresh bool) (idx Ma
 	fetchErr = errors.New(strings.Join(errs, "; "))
 
 	// Remote failed: fall back gracefully without overwriting valid caches.
-	c.mu.RLock()
+	// Clear memFetched and memLoaded so stale data never vouches for trust
+	// and subsequent non-forced Browse/Install calls retry immediately once online.
+	c.mu.Lock()
+	c.memStale = true
+	c.memFetched = false
+	c.memFetchErr = fetchErr
+	c.memLoaded = time.Time{}
 	if c.memIndex != nil {
 		cp := cloneMarketIndex(*c.memIndex)
-		c.mu.RUnlock()
+		c.mu.Unlock()
 		return cp, "cache", true, fetchErr
 	}
-	c.mu.RUnlock()
+	c.mu.Unlock()
 
 	if disk, err := c.readDiskCache(); err == nil {
-		c.storeMem(disk, false)
+		c.storeMem(disk, false, true, fetchErr)
 		return disk, "cache", true, fetchErr
 	}
 	return cloneMarketIndex(EmbeddedFallbackMarketIndex), "fallback", true, fetchErr
@@ -296,12 +328,21 @@ func (c *MarketClient) LoadIndex(ctx context.Context, forceRefresh bool) (idx Ma
 // fallback without touching the network, so the GUI can paint at once and
 // revalidate in the background.
 func (c *MarketClient) CachedIndex() (idx MarketIndex, source string) {
+	idx, source, _, _ = c.cachedSnapshot()
+	return idx, source
+}
+
+func (c *MarketClient) cachedSnapshot() (idx MarketIndex, source string, stale bool, fetchErr error) {
 	c.mu.RLock()
 	if c.memIndex != nil {
 		cp := cloneMarketIndex(*c.memIndex)
+		st := c.memStale
+		fe := c.memFetchErr
 		c.mu.RUnlock()
-		return cp, "cache"
+		return cp, "cache", st, fe
 	}
+	st := c.memStale
+	fe := c.memFetchErr
 	c.mu.RUnlock()
 	if disk, err := c.readDiskCache(); err == nil {
 		c.mu.Lock()
@@ -312,26 +353,28 @@ func (c *MarketClient) CachedIndex() (idx MarketIndex, source string) {
 			// Not fetched in this session: leave memLoaded zero so the next
 			// Browse still goes to the network.
 		}
+		st = c.memStale
+		fe = c.memFetchErr
 		c.mu.Unlock()
-		return disk, "cache"
+		return disk, "cache", st, fe
 	}
-	return cloneMarketIndex(EmbeddedFallbackMarketIndex), "fallback"
+	return cloneMarketIndex(EmbeddedFallbackMarketIndex), "fallback", st, fe
 }
 
 // Peek is Browse over CachedIndex: no network I/O.
 func (c *MarketClient) Peek(installed []PluginInfo, opts MarketBrowseOptions) MarketBrowseResult {
-	idx, source := c.CachedIndex()
-	return c.browseIndex(idx, source, false, nil, installed, opts)
+	idx, source, stale, fetchErr := c.cachedSnapshot()
+	return c.browseIndex(idx, source, stale, fetchErr, installed, opts, c.vouches(source, stale))
 }
 
 // Browse filters the market index and annotates compatibility, local install
 // state, available updates, and soft-withdrawal advisories.
 func (c *MarketClient) Browse(ctx context.Context, installed []PluginInfo, opts MarketBrowseOptions) MarketBrowseResult {
 	idx, source, stale, fetchErr := c.LoadIndex(ctx, opts.ForceRefresh)
-	return c.browseIndex(idx, source, stale, fetchErr, installed, opts)
+	return c.browseIndex(idx, source, stale, fetchErr, installed, opts, c.vouches(source, stale))
 }
 
-func (c *MarketClient) browseIndex(idx MarketIndex, source string, stale bool, fetchErr error, installed []PluginInfo, opts MarketBrowseOptions) MarketBrowseResult {
+func (c *MarketClient) browseIndex(idx MarketIndex, source string, stale bool, fetchErr error, installed []PluginInfo, opts MarketBrowseOptions, vouched bool) MarketBrowseResult {
 	res := MarketBrowseResult{
 		Source:    source,
 		Stale:     stale,
@@ -375,9 +418,9 @@ func (c *MarketClient) browseIndex(idx MarketIndex, source string, stale bool, f
 		if kindFilter != "" && !strings.EqualFold(entry.Kind, kindFilter) {
 			continue
 		}
-		if !c.firstParty && entry.Trust != TrustCommunity {
-			// A third-party index can't vouch for anything, so show the
-			// trust its packages will actually install with.
+		if !vouched && entry.Trust != TrustCommunity {
+			// An index that cannot vouch (third-party or stale cache) must show
+			// the trust its packages will actually install with.
 			entry.Trust = TrustCommunity
 		}
 		compat, incompatReason := CheckMarketCompatibility(entry, c.hostVersion)
@@ -484,7 +527,17 @@ func (c *MarketClient) InstallFromMarket(ctx context.Context, mgr *Manager, plug
 		return nil, fmt.Errorf("plugin %s@%s is incompatible with this host: %s", entry.ID, entry.Version, reason)
 	}
 
-	// Validate SHA-256 and download URL before touching the network.
+	// Validate version, archive size, SHA-256, and download URL before touching the network or disk.
+	if entry.Version == "" || strings.TrimSpace(entry.Version) != entry.Version ||
+		strings.ContainsAny(entry.Version, `/\`) || strings.Contains(entry.Version, "..") {
+		return nil, fmt.Errorf("market entry %s has invalid version %q", entry.ID, entry.Version)
+	}
+	if _, err := ParseSemVer(entry.Version); err != nil {
+		return nil, fmt.Errorf("market entry %s has invalid version %q: %w", entry.ID, entry.Version, err)
+	}
+	if entry.SizeBytes < 0 || entry.SizeBytes > maxPluginArchiveBytes {
+		return nil, fmt.Errorf("market entry %s@%s declares invalid archive size %d", entry.ID, entry.Version, entry.SizeBytes)
+	}
 	wantSum := strings.ToLower(strings.TrimSpace(entry.SHA256))
 	if len(wantSum) != 64 {
 		return nil, fmt.Errorf("market entry %s@%s is missing a valid 64-char SHA-256 checksum", entry.ID, entry.Version)
@@ -500,7 +553,10 @@ func (c *MarketClient) InstallFromMarket(ctx context.Context, mgr *Manager, plug
 		return nil, err
 	}
 	archiveName := fmt.Sprintf("market-%s-%s.zip", entry.ID, entry.Version)
-	archivePath := filepath.Join(c.layout.TmpDir(), archiveName)
+	archivePath, err := safeJoin(c.layout.TmpDir(), archiveName)
+	if err != nil {
+		return nil, fmt.Errorf("invalid market archive path for %s@%s: %w", entry.ID, entry.Version, err)
+	}
 	defer func() {
 		_ = os.Remove(archivePath)
 		_ = os.Remove(archivePath + ".part")
@@ -509,7 +565,15 @@ func (c *MarketClient) InstallFromMarket(ctx context.Context, mgr *Manager, plug
 	if opts.OnPhase != nil {
 		opts.OnPhase(MarketPhaseDownload)
 	}
-	if _, err := fetch.Resume(ctx, c.downloadClient, entry.DownloadURL, archivePath, entry.SizeBytes, wantSum, opts.OnProgress); err != nil {
+	maxBytes := maxPluginArchiveBytes
+	if entry.SizeBytes > 0 && entry.SizeBytes < maxBytes {
+		maxBytes = entry.SizeBytes
+	}
+	if _, err := fetch.ResumeDirect(ctx, c.downloadClient, entry.DownloadURL, archivePath, entry.SizeBytes, wantSum, opts.OnProgress, fetch.ResumeOptions{
+		BypassDownloader: true,
+		MaxBytes:         maxBytes,
+		StallTimeout:     c.downloadStallTimeout,
+	}); err != nil {
 		return nil, err
 	}
 	if opts.OnPhase != nil {
@@ -528,29 +592,7 @@ func (c *MarketClient) InstallFromMarket(ctx context.Context, mgr *Manager, plug
 
 // CheckMarketCompatibility verifies platform and engines constraints before downloading.
 func CheckMarketCompatibility(entry MarketEntry, hostVersion string) (bool, string) {
-	if len(entry.Platforms) > 0 {
-		cur := runtime.GOOS + "/" + runtime.GOARCH
-		matched := false
-		for _, p := range entry.Platforms {
-			if p == cur || p == "*" {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false, fmt.Sprintf("platform %s not supported (requires %s)", cur, strings.Join(entry.Platforms, ", "))
-		}
-	}
-	if entry.Engines.PluginAPI != "" && !MatchesRange(PluginAPIVersion, entry.Engines.PluginAPI) {
-		return false, fmt.Sprintf("requires pluginApi %s (host has %s)", entry.Engines.PluginAPI, PluginAPIVersion)
-	}
-	if entry.Engines.UIAPI != "" && !MatchesRange(UIAPIVersion, entry.Engines.UIAPI) {
-		return false, fmt.Sprintf("requires uiApi %s (host has %s)", entry.Engines.UIAPI, UIAPIVersion)
-	}
-	if hostVersion != "" && entry.Engines.ReimsGo != "" && !MatchesRange(hostVersion, entry.Engines.ReimsGo) {
-		return false, fmt.Sprintf("requires reims-go %s (host has %s)", entry.Engines.ReimsGo, hostVersion)
-	}
-	return true, ""
+	return checkHostCompatibility(entry.Platforms, entry.Engines, hostVersion)
 }
 
 func (c *MarketClient) fetchRemoteIndex(ctx context.Context, rawURL string) (MarketIndex, error) {
@@ -590,6 +632,10 @@ func (c *MarketClient) fetchRemoteIndex(ctx context.Context, rawURL string) (Mar
 }
 
 func (c *MarketClient) validateDownloadURL(rawURL string) error {
+	return validateMarketURL(rawURL, c.allowInsecureLocalhost)
+}
+
+func validateMarketURL(rawURL string, allowInsecureLocalhost bool) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" {
 		return errors.New("malformed URL")
@@ -598,7 +644,7 @@ func (c *MarketClient) validateDownloadURL(rawURL string) error {
 	case "https":
 		return nil
 	case "http":
-		if c.allowInsecureLocalhost {
+		if allowInsecureLocalhost {
 			host := strings.ToLower(u.Hostname())
 			if host == "127.0.0.1" || host == "localhost" || host == "::1" {
 				return nil
@@ -610,12 +656,18 @@ func (c *MarketClient) validateDownloadURL(rawURL string) error {
 	}
 }
 
-func (c *MarketClient) storeMem(idx MarketIndex, fetched bool) {
+func (c *MarketClient) storeMem(idx MarketIndex, fetched, stale bool, fetchErr error) {
 	cp := cloneMarketIndex(idx)
 	c.mu.Lock()
 	c.memIndex = &cp
-	c.memLoaded = time.Now()
-	c.memFetched = fetched
+	if stale {
+		c.memLoaded = time.Time{}
+	} else {
+		c.memLoaded = time.Now()
+	}
+	c.memFetched = fetched && !stale
+	c.memStale = stale
+	c.memFetchErr = fetchErr
 	c.mu.Unlock()
 }
 
@@ -644,19 +696,36 @@ func (c *MarketClient) writeDiskCache(idx MarketIndex) error {
 	if c.layout.Root == "" {
 		return nil
 	}
+	c.diskCacheMu.Lock()
+	defer c.diskCacheMu.Unlock()
 	cachePath := c.layout.IndexCachePath()
-	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+	dir := filepath.Dir(cachePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(idx, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := cachePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "index-cache-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, cachePath)
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, cachePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func selectChannelEntries(entries []MarketEntry, includeAlpha bool) map[string]MarketEntry {
@@ -701,6 +770,16 @@ func marketEntryMatchesQuery(e MarketEntry, q string) bool {
 		strings.Contains(strings.ToLower(e.Description.ZhCN), q) ||
 		strings.Contains(strings.ToLower(e.Description.EnUS), q) {
 		return true
+	}
+	for _, v := range e.Name.Extra {
+		if strings.Contains(strings.ToLower(v), q) {
+			return true
+		}
+	}
+	for _, v := range e.Description.Extra {
+		if strings.Contains(strings.ToLower(v), q) {
+			return true
+		}
 	}
 	for _, tag := range e.Tags {
 		if strings.Contains(strings.ToLower(tag), q) {

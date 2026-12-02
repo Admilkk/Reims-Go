@@ -47,12 +47,13 @@ type CustomThemeScheme struct {
 
 // StateFile is the authoritative persisted plugin state at `<DataRoot>/plugins/state.json`.
 type StateFile struct {
-	Schema         int                      `json:"schema"`
-	DeveloperMode  bool                     `json:"developer_mode,omitempty"`
-	ActiveThemeID  string                   `json:"active_theme_id,omitempty"`
-	ActiveSchemeID string                   `json:"active_scheme_id,omitempty"`
-	CustomSchemes  []CustomThemeScheme      `json:"custom_schemes,omitempty"`
-	Plugins        map[string]*PluginRecord `json:"plugins"`
+	Schema              int                      `json:"schema"`
+	DeveloperMode       bool                     `json:"developer_mode,omitempty"`
+	ActiveThemeID       string                   `json:"active_theme_id,omitempty"`
+	ActiveThemePluginID string                   `json:"active_theme_plugin_id,omitempty"`
+	ActiveSchemeID      string                   `json:"active_scheme_id,omitempty"`
+	CustomSchemes       []CustomThemeScheme      `json:"custom_schemes,omitempty"`
+	Plugins             map[string]*PluginRecord `json:"plugins"`
 }
 
 // StateStore safely reads and atomically writes state.json with .bak fallback.
