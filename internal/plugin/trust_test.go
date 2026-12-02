@@ -174,6 +174,11 @@ func TestStaleIndexDoesNotVouch(t *testing.T) {
 	if afterFail := liveClient.Browse(context.Background(), nil, plugin.MarketBrowseOptions{}); !afterFail.Stale || afterFail.Items[0].Entry.Trust != plugin.TrustCommunity {
 		t.Fatalf("non-forced Browse after failed refresh rebounded: stale=%v trust=%q", afterFail.Stale, afterFail.Items[0].Entry.Trust)
 	}
+	// Once remote recovers, the next non-forced Browse must retry and restore official trust immediately.
+	failRemote = false
+	if recovered := liveClient.Browse(context.Background(), nil, plugin.MarketBrowseOptions{}); recovered.Stale || recovered.Source != "remote" || recovered.Items[0].Entry.Trust != plugin.TrustOfficial {
+		t.Fatalf("non-forced Browse after recovery stayed stale: source=%q stale=%v trust=%q", recovered.Source, recovered.Stale, recovered.Items[0].Entry.Trust)
+	}
 }
 
 func TestOfficialPluginsStillNeedApproval(t *testing.T) {

@@ -356,4 +356,68 @@ func TestDisableAndRemoveActiveThemeSemantics(t *testing.T) {
 	if st.ActiveThemeID != "" || st.ActiveThemePluginID != "" || st.ActiveSchemeID != "" {
 		t.Fatalf("removing orphaned theme plugin left stale state: theme=%q plugin=%q scheme=%q", st.ActiveThemeID, st.ActiveThemePluginID, st.ActiveSchemeID)
 	}
+
+	// 5. Removing an orphaned legacy plugin whose ID happens to be a prefix of
+	// another live plugin's active theme ID MUST NOT clear that live theme.
+	prefixMan, _ := json.Marshal(plugin.Manifest{
+		Schema:    1,
+		ID:        "test.theme.pack.dark",
+		Version:   "1.0.0",
+		Name:      plugin.LocalizedText{EnUS: "Live Dark Theme"},
+		Publisher: "tester",
+		License:   "MIT",
+		Contributes: plugin.Contributes{
+			Themes: []plugin.ThemeContribution{{
+				ID:         "test.theme.pack.dark",
+				Name:       plugin.LocalizedText{EnUS: "Live Dark"},
+				Stylesheet: "theme.css",
+			}},
+		},
+	})
+	liveDarkZip := makePluginZip(t, map[string][]byte{
+		"plugin.json": prefixMan,
+		"theme.css":   []byte(".rg-p-sidebar { background: #181818; }"),
+	}, nil, false)
+	orphanMgr.Close()
+
+	mgr5 := openMgr(false)
+	if _, err := mgr5.InstallLocalArchive(ctx, liveDarkZip, plugin.PackageInstallOptions{}); err != nil {
+		t.Fatalf("install live dark theme: %v", err)
+	}
+	if err := mgr5.Enable(ctx, "test.theme.pack.dark", false); err != nil {
+		t.Fatalf("enable live dark theme: %v", err)
+	}
+	if err := mgr5.SetActiveTheme("test.theme.pack.dark", "carbon"); err != nil {
+		t.Fatalf("activate live dark theme: %v", err)
+	}
+	mgr5.Close()
+
+	// Inject a legacy state.json (no active_theme_plugin_id) with an orphaned prefix plugin "test.theme.pack".
+	store := plugin.NewStateStore(plugin.NewPluginsLayout(dataRoot).Root)
+	st, err = store.Load()
+	if err != nil {
+		t.Fatalf("load state for prefix collision test: %v", err)
+	}
+	st.ActiveThemePluginID = ""
+	st.Plugins["test.theme.pack"] = &plugin.PluginRecord{
+		ID:      "test.theme.pack",
+		Version: "1.0.0",
+		Source:  plugin.SourceLocal,
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatalf("save legacy state: %v", err)
+	}
+
+	mgr6 := openMgr(true)
+	defer mgr6.Close()
+	if err := mgr6.Remove(ctx, "test.theme.pack", true); err != nil {
+		t.Fatalf("remove orphaned prefix plugin: %v", err)
+	}
+	st, err = store.Load()
+	if err != nil {
+		t.Fatalf("reload state after prefix orphan remove: %v", err)
+	}
+	if st.ActiveThemeID != "test.theme.pack.dark" || st.ActiveSchemeID != "carbon" {
+		t.Fatalf("removing unrelated orphaned prefix plugin wiped live theme: theme=%q scheme=%q", st.ActiveThemeID, st.ActiveSchemeID)
+	}
 }

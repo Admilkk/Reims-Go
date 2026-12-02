@@ -797,37 +797,48 @@ func stripCSSNonCode(css string) string {
 	var b strings.Builder
 	b.Grow(len(css))
 	n := len(css)
-	for i := 0; i < n; {
-		// CSS block comment /* ... */
-		if i+1 < n && css[i] == '/' && css[i+1] == '*' {
-			end := strings.Index(css[i+2:], "*/")
-			b.WriteByte(' ')
-			if end < 0 {
-				break
-			}
-			i += 2 + end + 2
-			continue
+	i := 0
+
+	skipComment := func() bool {
+		if i+1 >= n || css[i] != '/' || css[i+1] != '*' {
+			return false
 		}
-		// Quoted string literal
-		if css[i] == '"' || css[i] == '\'' {
-			q := css[i]
-			i++
-			b.WriteByte(' ')
-			for i < n {
-				if css[i] == '\\' && i+1 < n {
-					if css[i+1] == '\r' && i+2 < n && css[i+2] == '\n' {
-						i += 3
-						continue
-					}
-					i += 2
+		end := strings.Index(css[i+2:], "*/")
+		if end < 0 {
+			i = n
+			return true
+		}
+		i += 2 + end + 2
+		return true
+	}
+
+	skipQuoted := func() bool {
+		if i >= n || (css[i] != '"' && css[i] != '\'') {
+			return false
+		}
+		q := css[i]
+		i++
+		for i < n {
+			if css[i] == '\\' && i+1 < n {
+				if css[i+1] == '\r' && i+2 < n && css[i+2] == '\n' {
+					i += 3
 					continue
 				}
-				if css[i] == q || css[i] == '\n' || css[i] == '\r' {
-					i++
-					break
-				}
-				i++
+				i += 2
+				continue
 			}
+			if css[i] == q || css[i] == '\n' || css[i] == '\r' {
+				i++
+				break
+			}
+			i++
+		}
+		return true
+	}
+
+	for i < n {
+		if skipComment() || skipQuoted() {
+			b.WriteByte(' ')
 			continue
 		}
 		// url(...) function (case-insensitive, not part of a longer identifier)
@@ -835,33 +846,7 @@ func stripCSSNonCode(css string) string {
 			b.WriteString("url()")
 			i += 4
 			for i < n {
-				if i+1 < n && css[i] == '/' && css[i+1] == '*' {
-					end := strings.Index(css[i+2:], "*/")
-					if end < 0 {
-						i = n
-						break
-					}
-					i += 2 + end + 2
-					continue
-				}
-				if css[i] == '"' || css[i] == '\'' {
-					q := css[i]
-					i++
-					for i < n {
-						if css[i] == '\\' && i+1 < n {
-							if css[i+1] == '\r' && i+2 < n && css[i+2] == '\n' {
-								i += 3
-								continue
-							}
-							i += 2
-							continue
-						}
-						if css[i] == q || css[i] == '\n' || css[i] == '\r' {
-							i++
-							break
-						}
-						i++
-					}
+				if skipComment() || skipQuoted() {
 					continue
 				}
 				if css[i] == '\\' && i+1 < n {

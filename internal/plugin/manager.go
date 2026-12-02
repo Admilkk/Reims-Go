@@ -750,7 +750,7 @@ func (m *Manager) Remove(ctx context.Context, id string, purgeData bool) error {
 		if !existsInState {
 			return fmt.Errorf("plugin %q not found", id)
 		}
-		if activeThemeID != "" && activeThemePluginID == "" && (activeThemeID == id || strings.HasPrefix(activeThemeID, id+".")) {
+		if activeThemeID != "" && activeThemePluginID == "" && m.registry.ThemeOwner(activeThemeID) == "" && (activeThemeID == id || strings.HasPrefix(activeThemeID, id+".")) {
 			ownsActiveTheme = true
 		}
 	}

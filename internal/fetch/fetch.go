@@ -184,8 +184,10 @@ func resumeWithOptions(ctx context.Context, client *http.Client, url, final stri
 				have = st.Size()
 			}
 		}
-		req, err := NewRequest(ctx, url)
+		reqCtx, cancelReq := context.WithCancel(ctx)
+		req, err := NewRequest(reqCtx, url)
 		if err != nil {
+			cancelReq()
 			return "", err
 		}
 		if have > 0 {
@@ -193,6 +195,7 @@ func resumeWithOptions(ctx context.Context, client *http.Client, url, final stri
 		}
 		resp, err := clientOr(client).Do(req)
 		if err != nil {
+			cancelReq()
 			return "", fmt.Errorf("download %s: %w", name, err)
 		}
 
@@ -205,6 +208,7 @@ func resumeWithOptions(ctx context.Context, client *http.Client, url, final stri
 			flags |= os.O_TRUNC
 		case http.StatusRequestedRangeNotSatisfiable:
 			resp.Body.Close()
+			cancelReq()
 			os.Remove(part)
 			if attempt > 0 {
 				return "", fmt.Errorf("download %s: HTTP 416", name)
@@ -212,10 +216,12 @@ func resumeWithOptions(ctx context.Context, client *http.Client, url, final stri
 			continue
 		default:
 			resp.Body.Close()
+			cancelReq()
 			return "", fmt.Errorf("download %s: HTTP %d", name, resp.StatusCode)
 		}
 		if opts.MaxBytes > 0 && resp.ContentLength > 0 && have+resp.ContentLength > opts.MaxBytes {
 			resp.Body.Close()
+			cancelReq()
 			_ = os.Remove(part)
 			return "", fmt.Errorf("download %s: content length %d exceeds %d byte limit", name, have+resp.ContentLength, opts.MaxBytes)
 		}
@@ -223,8 +229,9 @@ func resumeWithOptions(ctx context.Context, client *http.Client, url, final stri
 		if total <= 0 && resp.ContentLength > 0 {
 			total = have + resp.ContentLength
 		}
-		err = copyBody(resp.Body, part, flags, have, total, opts.MaxBytes, opts.StallTimeout, name, onProgress)
+		err = copyBody(resp.Body, cancelReq, part, flags, have, total, opts.MaxBytes, opts.StallTimeout, name, onProgress)
 		resp.Body.Close()
+		cancelReq()
 		if err != nil {
 			return "", err
 		}
@@ -245,7 +252,7 @@ func resumeWithOptions(ctx context.Context, client *http.Client, url, final stri
 	return final, nil
 }
 
-func copyBody(body io.ReadCloser, part string, flags int, have, total, maxBytes int64, stallTimeout time.Duration, name string, onProgress Progress) error {
+func copyBody(body io.Reader, cancelReq context.CancelFunc, part string, flags int, have, total, maxBytes int64, stallTimeout time.Duration, name string, onProgress Progress) error {
 	f, err := os.OpenFile(part, flags, 0o644)
 	if err != nil {
 		return err
@@ -254,10 +261,10 @@ func copyBody(body io.ReadCloser, part string, flags int, have, total, maxBytes 
 		stalled atomic.Bool
 		timer   *time.Timer
 	)
-	if stallTimeout > 0 {
+	if stallTimeout > 0 && cancelReq != nil {
 		timer = time.AfterFunc(stallTimeout, func() {
 			stalled.Store(true)
-			_ = body.Close()
+			cancelReq()
 		})
 		defer timer.Stop()
 	}

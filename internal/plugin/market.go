@@ -274,12 +274,10 @@ func NewMarketClient(opts MarketClientOptions) *MarketClient {
 func (c *MarketClient) LoadIndex(ctx context.Context, forceRefresh bool) (idx MarketIndex, source string, stale bool, fetchErr error) {
 	if !forceRefresh {
 		c.mu.RLock()
-		if c.memIndex != nil && time.Since(c.memLoaded) < c.cacheTTL {
+		if c.memIndex != nil && !c.memStale && time.Since(c.memLoaded) < c.cacheTTL {
 			cp := cloneMarketIndex(*c.memIndex)
-			st := c.memStale
-			fe := c.memFetchErr
 			c.mu.RUnlock()
-			return cp, "cache", st, fe
+			return cp, "cache", false, nil
 		}
 		c.mu.RUnlock()
 	}
@@ -305,13 +303,14 @@ func (c *MarketClient) LoadIndex(ctx context.Context, forceRefresh bool) (idx Ma
 	fetchErr = errors.New(strings.Join(errs, "; "))
 
 	// Remote failed: fall back gracefully without overwriting valid caches.
-	// Clear memFetched so stale data never vouches for official/verified trust.
+	// Clear memFetched and memLoaded so stale data never vouches for trust
+	// and subsequent non-forced Browse/Install calls retry immediately once online.
 	c.mu.Lock()
 	c.memStale = true
 	c.memFetched = false
 	c.memFetchErr = fetchErr
+	c.memLoaded = time.Time{}
 	if c.memIndex != nil {
-		c.memLoaded = time.Now()
 		cp := cloneMarketIndex(*c.memIndex)
 		c.mu.Unlock()
 		return cp, "cache", true, fetchErr
@@ -661,7 +660,11 @@ func (c *MarketClient) storeMem(idx MarketIndex, fetched, stale bool, fetchErr e
 	cp := cloneMarketIndex(idx)
 	c.mu.Lock()
 	c.memIndex = &cp
-	c.memLoaded = time.Now()
+	if stale {
+		c.memLoaded = time.Time{}
+	} else {
+		c.memLoaded = time.Now()
+	}
 	c.memFetched = fetched && !stale
 	c.memStale = stale
 	c.memFetchErr = fetchErr

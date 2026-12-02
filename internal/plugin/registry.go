@@ -825,6 +825,26 @@ func (r *Registry) PluginOwnsTheme(pluginID, themeID string) bool {
 	return false
 }
 
+// ThemeOwner returns the plugin ID that registers or declares themeID, or "".
+func (r *Registry) ThemeOwner(themeID string) string {
+	if themeID == "" {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if th, ok := r.themes[themeID]; ok && th.PluginID != "" {
+		return th.PluginID
+	}
+	for pid, e := range r.entries {
+		for _, th := range e.def.Manifest.Contributes.Themes {
+			if th.ID == themeID {
+				return pid
+			}
+		}
+	}
+	return ""
+}
+
 func (r *Registry) RegisterUIScript(sc *Scope, us UIScriptContribution) {
 	if us.ID == "" {
 		return
