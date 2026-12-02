@@ -144,6 +144,7 @@
     ]
   },
   "runtime.empty": "尚未安装任何便携运行时。",
+  "runtime.install_in_use": "停止使用此运行时的虚拟机后再试一次导入",
   "runtime.not_found": {
     "message": "未找到运行时 \"{name}\"",
     "$params": [
@@ -934,10 +935,16 @@
     ]
   },
   "err.clone.backing_in_use": {
-    "message": "CoW 副本「{clone}」仍依赖此磁盘，解除依赖后才能继续",
+    "message": "「{clone}」仍依赖此磁盘，删除该副本后才能继续",
     "$params": [
       "clone"
     ]
+  },
+  "err.clone.disk_busy": "等待此磁盘上的操作完成后再试",
+  "err.clone.registry_busy": "等待其他虚拟机操作完成后再试",
+  "err.clone.disk_running": {
+    "message": "「{name}」正在使用此磁盘，停止该虚拟机后再派生副本",
+    "$params": ["name"]
   },
   "err.snapshot.vm_running": {
     "message": "请先停止「{name}」再创建、回滚或删除恢复点",

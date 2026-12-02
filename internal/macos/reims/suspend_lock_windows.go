@@ -20,7 +20,7 @@ func lockVMFile(f *os.File) error {
 }
 
 func mediaFileID(path string, _ os.FileInfo) (uint64, uint64, error) {
-	name, err := windows.UTF16PtrFromString(path)
+	name, err := windowsDiskPath(path)
 	if err != nil {
 		return 0, 0, err
 	}

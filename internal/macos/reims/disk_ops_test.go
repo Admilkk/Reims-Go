@@ -3,11 +3,17 @@ package reims
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Nwflower/reims-go/internal/driver"
+	"github.com/Nwflower/reims-go/internal/i18n"
 )
 
 func TestResolveCompactQCOW2Options(t *testing.T) {
@@ -90,7 +96,7 @@ func TestHasQCOW2BackingFile(t *testing.T) {
 	standalone := filepath.Join(dir, "standalone.qcow2")
 	overlay := filepath.Join(dir, "overlay.qcow2")
 
-	var h [16]byte
+	var h [24]byte
 	copy(h[:4], "QFI\xfb")
 	binary.BigEndian.PutUint32(h[4:8], 3)
 	if err := os.WriteFile(standalone, h[:], 0o644); err != nil {
@@ -100,12 +106,190 @@ func TestHasQCOW2BackingFile(t *testing.T) {
 		t.Fatalf("standalone HasQCOW2BackingFile = (%v, %v), want (false, nil)", has, err)
 	}
 
-	binary.BigEndian.PutUint64(h[8:16], 104)
-	if err := os.WriteFile(overlay, h[:], 0o644); err != nil {
+	parent := filepath.Base(standalone)
+	binary.BigEndian.PutUint64(h[8:16], uint64(len(h)))
+	binary.BigEndian.PutUint32(h[16:20], uint32(len(parent)))
+	if err := os.WriteFile(overlay, append(h[:], parent...), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if has, err := HasQCOW2BackingFile(overlay); err != nil || !has {
 		t.Fatalf("overlay HasQCOW2BackingFile = (%v, %v), want (true, nil)", has, err)
+	}
+}
+
+func TestCoWRegisteredChainsAndDeletion(t *testing.T) {
+	root := t.TempDir()
+	c := &Client{imagesDir: filepath.Join(root, "images"), registryDir: filepath.Join(root, "registry")}
+	ctx := context.Background()
+	base := filepath.Join(root, "base", "disk.qcow2")
+	middle := c.CoWImagePath("middle")
+	orphan := c.CoWImagePath("orphan")
+	linked := filepath.Join(root, "custom", "linked-disk.img")
+	empty := filepath.Join(root, "damaged", "disk.qcow2")
+	writeTestCoWFile(t, base, nil)
+	writeTestCoWFile(t, empty, nil)
+	writeTestCoWFile(t, middle, testBackingHeader(base))
+	writeTestCoWFile(t, orphan, testBackingHeader(base))
+	writeTestCoWFile(t, linked, testBackingHeader(middle))
+	baseVM := testDiskVM(t, "base", filepath.Dir(base), base)
+	middleVM := testDiskVM(t, "middle", filepath.Join(root, "middle"), middle)
+	linkedVM := testDiskVM(t, "linked", filepath.Dir(linked), linked)
+	damagedVM := testDiskVM(t, "damaged", filepath.Dir(empty), empty)
+
+	writeTestRegistrations(t, c, baseVM, middleVM, linkedVM, damagedVM)
+	err := c.deleteWithCoW(ctx, middleVM.Name, false, func() error {
+		t.Fatal("cannot delete a managed image used by another VM")
+		return nil
+	})
+	assertCoWInUse(t, err, linkedVM.Name)
+
+	writeTestRegistrations(t, c, baseVM, linkedVM, damagedVM)
+	release, err := c.LockDiskForWrite(ctx, baseVM.Name, base)
+	if release != nil {
+		release()
+	}
+	assertCoWInUse(t, err, linkedVM.Name)
+
+	writeTestRegistrations(t, c, baseVM, middleVM, damagedVM)
+	if err := c.deleteWithCoW(ctx, middleVM.Name, false, func() error {
+		writeTestRegistrations(t, c, baseVM, damagedVM)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(middle); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted VM's overlay remains: %v", err)
+	}
+	if _, err := os.Stat(orphan); err != nil {
+		t.Fatalf("unregistered disk should be preserved: %v", err)
+	}
+	release, err = c.LockDiskForWrite(ctx, baseVM.Name, "")
+	if err != nil {
+		t.Fatalf("historical orphan or truncated disk blocked the parent: %v", err)
+	}
+	release()
+}
+
+func TestCoWBrokenVMDeletionAndKeepFiles(t *testing.T) {
+	root := t.TempDir()
+	c := &Client{imagesDir: filepath.Join(root, "images"), registryDir: filepath.Join(root, "registry")}
+	ctx := context.Background()
+	broken := driver.VMInfo{Name: "broken", Directory: filepath.Join(root, "broken")}
+	writeTestCoWFile(t, filepath.Join(broken.Directory, "vm.toml"), []byte("invalid = ["))
+	disk := filepath.Join(broken.Directory, "nested", "base.qcow2")
+	overlay := c.CoWImagePath("child")
+	child := testDiskVM(t, "child", filepath.Join(root, "child"), overlay)
+	writeTestCoWFile(t, overlay, testBackingHeader(disk))
+	writeTestRegistrations(t, c, broken, child)
+	assertCoWInUse(t, c.deleteWithCoW(ctx, broken.Name, false, func() error {
+		t.Fatal("cannot delete the backing disk inside a broken VM directory")
+		return nil
+	}), child.Name)
+
+	if err := c.deleteWithCoW(ctx, child.Name, true, func() error {
+		writeTestRegistrations(t, c, broken)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(overlay); err != nil {
+		t.Fatalf("keep-files removed the clone disk: %v", err)
+	}
+	if err := c.deleteWithCoW(ctx, broken.Name, false, func() error { return nil }); err != nil {
+		t.Fatalf("broken VM with no registered dependents should be deletable: %v", err)
+	}
+}
+
+func TestCoWDiskLocksSeparateDisksAndShareHardLinks(t *testing.T) {
+	root := t.TempDir()
+	c := &Client{imagesDir: filepath.Join(root, "images")}
+	first, second := filepath.Join(root, "first.qcow2"), filepath.Join(root, "second.qcow2")
+	writeTestCoWFile(t, first, nil)
+	writeTestCoWFile(t, second, nil)
+	release, err := c.LockCoWDisks(context.Background(), first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	unrelated, err := c.LockCoWDisks(context.Background(), second)
+	if err != nil {
+		t.Fatalf("the second disk waited on the first: %v", err)
+	}
+	unrelated()
+	alias := filepath.Join(root, "first-alias.qcow2")
+	if err := os.Link(first, alias); err != nil {
+		t.Skipf("hardlinks unavailable: %v", err)
+	}
+	wait, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	aliasLock, err := c.LockCoWDisks(wait, alias)
+	if aliasLock != nil {
+		aliasLock()
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("hardlinked alias should share the lock: %v", err)
+	}
+}
+
+func TestCoWCloneRefusesDiskInUseByAnotherVM(t *testing.T) {
+	root := t.TempDir()
+	c := &Client{imagesDir: filepath.Join(root, "images")}
+	disk := filepath.Join(root, "shared.qcow2")
+	writeTestCoWFile(t, disk, nil)
+	source := testDiskVM(t, "source", filepath.Join(root, "source"), disk)
+	active := testDiskVM(t, "active", filepath.Join(root, "active"), disk)
+	vms := []VMListItem{
+		{Name: source.Name, Dir: source.Directory, State: "stopped"},
+		{Name: active.Name, Dir: active.Directory, State: "running"},
+	}
+	err := c.checkCoWCloneSource(vms, source.Name, disk, "clone")
+	var coded *i18n.CodedError
+	if !errors.As(err, &coded) || coded.Code != "E_COW_DISK_RUNNING" || coded.Params["name"] != active.Name {
+		t.Fatalf("expected the active VM to prevent cloning its disk, got %v", err)
+	}
+}
+
+func testBackingHeader(parent string) []byte {
+	const offset = 104
+	header := make([]byte, offset+len(parent))
+	copy(header, "QFI\xfb")
+	binary.BigEndian.PutUint32(header[4:8], 3)
+	binary.BigEndian.PutUint64(header[8:16], offset)
+	binary.BigEndian.PutUint32(header[16:20], uint32(len(parent)))
+	copy(header[offset:], parent)
+	return header
+}
+
+func testDiskVM(t *testing.T, name, dir, disk string) driver.VMInfo {
+	t.Helper()
+	writeTestCoWFile(t, filepath.Join(dir, "vm.toml"), []byte(fmt.Sprintf("disk = %q\n", disk)))
+	return driver.VMInfo{Name: name, Directory: dir}
+}
+
+func writeTestRegistrations(t *testing.T, c *Client, vms ...driver.VMInfo) {
+	t.Helper()
+	var registry strings.Builder
+	for _, vm := range vms {
+		fmt.Fprintf(&registry, "[[vm]]\nname = %q\ndir = %q\n", vm.Name, vm.Directory)
+	}
+	writeTestCoWFile(t, filepath.Join(c.registryDir, "vms.toml"), []byte(registry.String()))
+}
+
+func writeTestCoWFile(t *testing.T, path string, contents []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, contents, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertCoWInUse(t *testing.T, err error, clone string) {
+	t.Helper()
+	var coded *i18n.CodedError
+	if !errors.As(err, &coded) || coded.Code != "E_COW_BACKING_IN_USE" || coded.Params["clone"] != clone {
+		t.Fatalf("want E_COW_BACKING_IN_USE for %s, got %v", clone, err)
 	}
 }
 

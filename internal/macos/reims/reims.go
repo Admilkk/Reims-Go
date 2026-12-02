@@ -27,9 +27,10 @@ type Client struct {
 	Env    []string
 	Locale i18n.Locale
 
-	imagesDir string
-	probeGPUs func() []host.GPUInfo
-	statFile  func(string) (os.FileInfo, error)
+	imagesDir   string
+	registryDir string
+	probeGPUs   func() []host.GPUInfo
+	statFile    func(string) (os.FileInfo, error)
 }
 
 func NewClient(cfg *config.Config, installed rt.Installed) *Client {
@@ -41,6 +42,13 @@ func NewClient(cfg *config.Config, installed rt.Installed) *Client {
 		c.Locale = cfg.Locale
 		if cfg.DataRoot != "" {
 			c.imagesDir = cfg.ImagesDir()
+			c.registryDir = filepath.Join(cfg.XDGConfigDir(), "reims-ctl")
+			for _, entry := range c.Env {
+				key, value, _ := strings.Cut(entry, "=")
+				if strings.EqualFold(key, "REIMS_CTL_CONFIG_DIR") {
+					c.registryDir = value
+				}
+			}
 		}
 	}
 	return c
@@ -765,14 +773,10 @@ func (c *Client) Create(ctx context.Context, o CreateOpts, stdout, stderr io.Wri
 	if err != nil {
 		return err
 	}
-	if o.Start && o.Disk != "" && o.DiskMode == "in-place" {
-		release, err := c.LockDiskForWrite(ctx, o.Name, o.Disk)
-		if err != nil {
-			return err
-		}
-		defer release()
+	if c.imagesDir == "" || o.Disk == "" {
+		return c.run(ctx, stdout, stderr, args...)
 	}
-	return c.run(ctx, stdout, stderr, args...)
+	return c.createWithDisk(ctx, o, args, stdout, stderr)
 }
 
 func (c *Client) Set(ctx context.Context, o SetOpts, stdout, stderr io.Writer) error {
@@ -838,12 +842,11 @@ func BuildDeleteArgs(name string, keepFiles bool) []string {
 }
 
 func (c *Client) Delete(ctx context.Context, name string, keepFiles bool, stdout, stderr io.Writer) error {
-	if !keepFiles {
-		release, err := c.lockCoWBacking(ctx, name, "", true)
-		if err != nil {
-			return err
-		}
-		defer release()
+	removeVM := func() error {
+		return c.run(ctx, stdout, stderr, BuildDeleteArgs(name, keepFiles)...)
 	}
-	return c.run(ctx, stdout, stderr, BuildDeleteArgs(name, keepFiles)...)
+	if c.imagesDir == "" {
+		return removeVM()
+	}
+	return c.deleteWithCoW(ctx, name, keepFiles, removeVM)
 }

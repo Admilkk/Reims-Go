@@ -479,11 +479,30 @@ func (rt *Router) ResolveVM(ctx context.Context, vmName string) (Driver, VMInfo,
 
 // ResolveRef resolves a VM within an explicit owning driver.
 func (rt *Router) ResolveRef(ctx context.Context, ref VMRef) (Driver, VMInfo, error) {
+	return rt.resolveRef(ctx, ref, false)
+}
+
+// ResolveRefForDelete can resolve by inventory when a driver cannot load a
+// VM's settings. The driver still decides whether deletion is allowed.
+func (rt *Router) ResolveRefForDelete(ctx context.Context, ref VMRef) (Driver, VMInfo, error) {
+	return rt.resolveRef(ctx, ref, true)
+}
+
+func (rt *Router) resolveRef(ctx context.Context, ref VMRef, deleting bool) (Driver, VMInfo, error) {
 	ref = NewVMRef(ref.DriverID, ref.Name)
 	d, err := rt.DriverByID(ref.DriverID)
 	if err == nil {
 		vm, showErr := d.Show(ctx, ref.Name)
 		if showErr != nil {
+			if deleting {
+				list, err := d.List(ctx)
+				if err == nil {
+					item, found, err := matchDeletionVM(list, ref)
+					if err != nil || found {
+						return d, item, err
+					}
+				}
+			}
 			return nil, VMInfo{}, showErr
 		}
 		vm.DriverID = d.ID()
@@ -496,6 +515,25 @@ func (rt *Router) ResolveRef(ctx context.Context, ref VMRef) (Driver, VMInfo, er
 		}
 	}
 	return nil, VMInfo{}, errors.Join(err, inventoryErr)
+}
+
+func matchDeletionVM(list []VMInfo, ref VMRef) (VMInfo, bool, error) {
+	var vm VMInfo
+	matches := 0
+	for _, item := range list {
+		item.DriverID = ref.DriverID
+		if item.Name == ref.Name {
+			return item, true, nil
+		}
+		if strings.EqualFold(item.Name, ref.Name) {
+			vm = item
+			matches++
+		}
+	}
+	if matches > 1 {
+		return VMInfo{}, false, fmt.Errorf("VM name %q matches multiple VMs in driver %q; use the registered spelling", ref.Name, ref.DriverID)
+	}
+	return vm, matches == 1, nil
 }
 
 // PluginInUseChecker reports a plugin as in use while a guest driver it

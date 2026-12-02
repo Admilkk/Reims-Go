@@ -1092,11 +1092,15 @@ func (a *App) OpenProcessorScheduling() error {
 func (a *App) InstallRuntimeArchive(archivePath string) (*rt.Installed, error) {
 	a.mu.Lock()
 	cfg := a.cfg
+	loc := i18n.EffectiveLocale(cfg.Locale)
 	a.mu.Unlock()
 	a.emitLog("runtime", "Installing portable runtime: "+archivePath)
 	inst, err := rt.InstallFromArchive(cfg, archivePath)
 	if err != nil {
 		a.emitLog("runtime", "Install failed: "+err.Error())
+		if errors.Is(err, rt.ErrRuntimeInUse) {
+			return nil, i18n.NewCodedError(loc, "E_RUNTIME_IN_USE", "runtime.install_in_use", nil, err)
+		}
 		return nil, err
 	}
 	a.mu.Lock()

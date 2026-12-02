@@ -2,7 +2,6 @@ package reims
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -98,22 +97,10 @@ func ParseResizeTarget(currentVirtualBytes uint64, raw string) (uint64, string, 
 	return newBytes, arg, nil
 }
 
-// HasQCOW2BackingFile reports whether path is a qcow2 image with a non-zero
-// backing_file_offset in its header (i.e. a CoW overlay).
+// HasQCOW2BackingFile reports whether path is a linked qcow2 image.
 func HasQCOW2BackingFile(path string) (bool, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	var hdr [16]byte
-	if _, err := f.ReadAt(hdr[:], 0); err != nil {
-		return false, err
-	}
-	if string(hdr[:4]) != "QFI\xfb" {
-		return false, nil
-	}
-	return binary.BigEndian.Uint64(hdr[8:16]) != 0, nil
+	_, hasBacking, err := host.ReadQCOW2BackingPath(path)
+	return hasBacking, err
 }
 
 // QCOW2CreateOptions is the single source of truth for qcow2 image creation

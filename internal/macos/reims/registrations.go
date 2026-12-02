@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/driver"
@@ -19,8 +20,12 @@ func ListRegisteredVMs(dataRoot string) ([]driver.VMInfo, error) {
 	if !overridden {
 		dir = filepath.Join((&config.Config{DataRoot: dataRoot}).XDGConfigDir(), "reims-ctl")
 	}
+	return readRegisteredVMs(dir)
+}
+
+func readRegisteredVMs(dir string) ([]driver.VMInfo, error) {
 	path := filepath.Join(dir, "vms.toml")
-	raw, err := os.ReadFile(path)
+	raw, err := readVMMetadata(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -47,4 +52,26 @@ func ListRegisteredVMs(dataRoot string) ([]driver.VMInfo, error) {
 		})
 	}
 	return vms, nil
+}
+
+// vmSystemDisk mirrors reims-ctl's Vm::disk, which resolves relative paths
+// against the registered VM directory.
+func vmSystemDisk(dir string) (string, error) {
+	raw, err := readVMMetadata(filepath.Join(dir, "vm.toml"))
+	if err != nil {
+		return "", err
+	}
+	var vm struct {
+		Disk string `toml:"disk"`
+	}
+	if err := toml.Unmarshal(raw, &vm); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(vm.Disk) == "" {
+		return "", fmt.Errorf("VM config in %s has no system disk", dir)
+	}
+	if filepath.IsAbs(vm.Disk) {
+		return filepath.Clean(vm.Disk), nil
+	}
+	return filepath.Join(dir, vm.Disk), nil
 }

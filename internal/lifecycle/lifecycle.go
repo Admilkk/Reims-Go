@@ -31,31 +31,12 @@ func (s *Service) Resolve(ctx context.Context, driverID, name string) (driver.Dr
 	return s.router.ResolveVM(ctx, name)
 }
 
-// ResolveForDelete also finds registered macOS VMs whose configuration cannot be loaded.
+// ResolveForDelete also finds registered VMs whose configuration cannot be loaded.
 func (s *Service) ResolveForDelete(ctx context.Context, driverID, name string) (driver.Driver, driver.VMInfo, error) {
-	d, vm, err := s.Resolve(ctx, driverID, name)
-	if err == nil || driverID == "" {
-		return d, vm, err
+	if driverID != "" {
+		return s.router.ResolveRefForDelete(ctx, driver.NewVMRef(driverID, name))
 	}
-	ref := driver.NewVMRef(driverID, name)
-	if ref.DriverID != driver.BuiltinReimsMacOSDriverID {
-		return d, vm, err
-	}
-	macOS, driverErr := s.router.DriverByID(ref.DriverID)
-	if driverErr != nil {
-		return d, vm, err
-	}
-	listed, listErr := macOS.List(ctx)
-	if listErr != nil {
-		return d, vm, err
-	}
-	for _, item := range listed {
-		if item.Name == ref.Name && item.State == "broken" {
-			item.DriverID = macOS.ID()
-			return macOS, item, nil
-		}
-	}
-	return d, vm, err
+	return s.router.ResolveVM(ctx, name)
 }
 
 func defaultPayload(d driver.Driver, vm driver.VMInfo) plugin.BeforeStartPayload {
@@ -153,6 +134,11 @@ func (s *Service) Delete(ctx context.Context, ref driver.VMRef, keepFiles bool, 
 	if err != nil {
 		return err
 	}
+	return s.DeleteResolved(ctx, d, vm, keepFiles, stdout, stderr)
+}
+
+// DeleteResolved uses the VM resolved for the caller's deletion flow.
+func (s *Service) DeleteResolved(ctx context.Context, d driver.Driver, vm driver.VMInfo, keepFiles bool, stdout, stderr io.Writer) error {
 	if err := d.Delete(ctx, vm.Name, keepFiles, stdout, stderr); err != nil {
 		return err
 	}

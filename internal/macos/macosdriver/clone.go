@@ -53,18 +53,6 @@ func (d *ReimsMacOSDriver) CloneCoW(ctx context.Context, sourceName, cloneName s
 		return err
 	}
 	defer release()
-	releaseImages, err := c.LockCoWImages(ctx)
-	if err != nil {
-		return err
-	}
-	defer releaseImages()
-	src, err = c.Show(ctx, sourceName)
-	if err != nil {
-		return err
-	}
-	if vmRunning(ctx, c, sourceName, src) {
-		return fmt.Errorf("stop %s before cloning it", sourceName)
-	}
 	if reims.HasSuspendState(src.Directory) {
 		return i18n.NewCodedError(c.Locale, "E_VM_CLONE_SUSPENDED", "err.suspend.action_blocked", i18n.Vars{"name": sourceName}, nil)
 	}
@@ -84,14 +72,18 @@ func (d *ReimsMacOSDriver) CloneCoW(ctx context.Context, sourceName, cloneName s
 			return fmt.Errorf("invalid clone name %q: %s", cloneName, issue.Message)
 		}
 	}
-	if existing, err := c.List(ctx); err == nil {
-		for _, vm := range existing {
-			if strings.EqualFold(vm.Name, cloneName) {
-				return fmt.Errorf("VM name %q is already taken", cloneName)
-			}
-		}
+	overlayPath, err := c.NewCoWImagePath(cloneName)
+	if err != nil {
+		return err
 	}
-	overlayPath := c.CoWImagePath(cloneName)
+	releaseDisks, err := c.LockCoWDisks(ctx, srcDisk, overlayPath)
+	if err != nil {
+		return err
+	}
+	defer releaseDisks()
+	if err := c.CheckCoWCloneSource(ctx, sourceName, srcDisk, cloneName); err != nil {
+		return err
+	}
 	if _, err := os.Lstat(overlayPath); err == nil {
 		return fmt.Errorf("clone overlay already exists: %s", overlayPath)
 	} else if !os.IsNotExist(err) {
@@ -104,8 +96,7 @@ func (d *ReimsMacOSDriver) CloneCoW(ctx context.Context, sourceName, cloneName s
 	}
 	audio, network, logs, capture := src.Audio, src.Network, src.Logs, src.Capture
 	createOpts := reims.CreateOpts{Name: cloneName, SourceMode: "disk", Disk: overlayPath, DiskMode: "in-place", DiskController: src.DiskController, CPUs: src.CPUs, Memory: src.Memory, Graphics: src.Graphics, GPU: src.GPU, Resolution: src.Resolution, Displays: src.Displays, Capture: &capture, Audio: &audio, Network: &network, Logs: &logs, Start: false}
-	if err := c.Create(ctx, createOpts, stdout, stderr); err != nil {
-		_ = os.Remove(overlayPath)
+	if err := c.RegisterCoWClone(ctx, createOpts, stdout, stderr); err != nil {
 		return err
 	}
 	if postSet, ok := reims.PostCreateSetOpts(createOpts); ok {

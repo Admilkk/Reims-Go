@@ -89,13 +89,11 @@ func (d *ReimsMacOSDriver) RunSnapshot(ctx context.Context, name, operation, sna
 	if !strings.EqualFold(filepath.Ext(diskPath), ".qcow2") {
 		return fmt.Errorf("restore points require a qcow2 disk")
 	}
-	if operation == "restore" {
-		releaseDisk, err := c.LockDiskForWrite(ctx, name, diskPath)
-		if err != nil {
-			return err
-		}
-		defer releaseDisk()
+	releaseDisk, err := c.LockDiskForWrite(ctx, name, diskPath)
+	if err != nil {
+		return err
 	}
+	defer releaseDisk()
 	cfg := d.getConfig()
 	return reims.RunDiskSnapshot(ctx, active.QemuImgPath(), rt.BuildChildEnv(&cfg, active), flag, clean, diskPath)
 }

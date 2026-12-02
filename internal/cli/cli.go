@@ -292,6 +292,9 @@ func cmdRuntime(cfg *config.Config, loc i18n.Locale, args []string) error {
 		}
 		inst, err := rt.InstallFromArchive(cfg, args[1])
 		if err != nil {
+			if errors.Is(err, rt.ErrRuntimeInUse) {
+				return i18n.NewCodedError(loc, "E_RUNTIME_IN_USE", "runtime.install_in_use", nil, err)
+			}
 			return err
 		}
 		cfg.ActiveRuntime = inst.Commit

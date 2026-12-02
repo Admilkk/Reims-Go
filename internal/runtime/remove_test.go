@@ -102,3 +102,46 @@ func TestRemoveRuntimeInUseWindows(t *testing.T) {
 		t.Fatalf("locked runtime should remain intact: %v", err)
 	}
 }
+
+func TestReplaceRuntimeInUseWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows file locking semantics only")
+	}
+	root := t.TempDir()
+	finalDir, bundleDir := filepath.Join(root, "installed"), filepath.Join(root, "bundle")
+	writeFakeRuntime(t, finalDir, Manifest{SchemaVersion: 2, Commit: "original"})
+	writeFakeRuntime(t, bundleDir, Manifest{SchemaVersion: 2, Commit: "replacement"})
+	locked, err := os.Open(filepath.Join(finalDir, "bin", "reims-ctl.exe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locked.Close()
+
+	err = replaceRuntimeDirectory(bundleDir, finalDir)
+	if !errors.Is(err, ErrRuntimeInUse) {
+		t.Fatalf("want ErrRuntimeInUse, got %v", err)
+	}
+	for dir, want := range map[string]string{finalDir: "original", bundleDir: "replacement"} {
+		manifest, err := readManifest(filepath.Join(dir, "manifest.json"))
+		if err != nil || manifest.Commit != want {
+			t.Fatalf("runtime %s changed: %+v, %v", dir, manifest, err)
+		}
+	}
+}
+
+func TestReplaceRuntimeRecoversBackupAndRollsBack(t *testing.T) {
+	root := t.TempDir()
+	finalDir := filepath.Join(root, "installed")
+	backup := finalDir + ".replace.tmp"
+	writeFakeRuntime(t, backup, Manifest{SchemaVersion: 2, Commit: "original"})
+	if err := replaceRuntimeDirectory(filepath.Join(root, "missing-bundle"), finalDir); err == nil {
+		t.Fatal("activation with a missing bundle succeeded")
+	}
+	manifest, err := readManifest(filepath.Join(finalDir, "manifest.json"))
+	if err != nil || manifest.Commit != "original" {
+		t.Fatalf("previous runtime was not restored: %+v, %v", manifest, err)
+	}
+	if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rollback left a backup in place: %v", err)
+	}
+}

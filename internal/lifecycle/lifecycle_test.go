@@ -14,12 +14,13 @@ import (
 )
 
 type testDriver struct {
-	id                                     string
-	vms                                    []driver.VMInfo
-	starts, stops, sets                    int
-	suspends, resumes, discardSuspends     int
-	lastResumeEnv                          []string
-	storageCalls                           []string
+	id                                 string
+	vms                                []driver.VMInfo
+	starts, stops, sets                int
+	suspends, resumes, discardSuspends int
+	lastResumeEnv                      []string
+	storageCalls                       []string
+	deletedName                        string
 }
 
 func (d *testDriver) ID() string                                    { return d.id }
@@ -32,7 +33,7 @@ func (d *testDriver) SettingsSchema() *plugin.SettingsSchema        { return nil
 func (d *testDriver) List(context.Context) ([]driver.VMInfo, error) { return d.vms, nil }
 func (d *testDriver) Show(_ context.Context, name string) (driver.VMInfo, error) {
 	for _, vm := range d.vms {
-		if vm.Name == name {
+		if vm.Name == name && vm.State != "broken" {
 			return vm, nil
 		}
 	}
@@ -59,7 +60,10 @@ func (d *testDriver) Stop(context.Context, string, bool, io.Writer, io.Writer) e
 	d.stops++
 	return nil
 }
-func (d *testDriver) Delete(context.Context, string, bool, io.Writer, io.Writer) error { return nil }
+func (d *testDriver) Delete(_ context.Context, name string, _ bool, _, _ io.Writer) error {
+	d.deletedName = name
+	return nil
+}
 
 func (d *testDriver) Suspend(_ context.Context, req driver.SuspendRequest) (driver.SuspendResult, error) {
 	d.suspends++
@@ -103,6 +107,25 @@ func registerTestDriver(t *testing.T, reg *plugin.Registry, d *testDriver) {
 			return nil
 		}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDeleteResolvesBrokenVMThroughItsDriverInventory(t *testing.T) {
+	reg := plugin.NewRegistry(nil)
+	drv := &testDriver{id: "test.driver.linux", vms: []driver.VMInfo{{Name: "Broken-VM", State: "broken"}}}
+	registerTestDriver(t, reg, drv)
+	ctx := context.Background()
+	reg.Reconcile(ctx)
+	svc := New(reg, driver.NewRouter(reg, nil), nil)
+	ref := driver.NewVMRef(drv.id, "broken-vm")
+	if err := svc.Delete(ctx, ref, false, io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if drv.deletedName != "Broken-VM" {
+		t.Fatalf("deletion received %q instead of the registered name", drv.deletedName)
+	}
+	if _, _, err := svc.Resolve(ctx, drv.id, "Broken-VM"); err == nil {
+		t.Fatal("settings resolution should still report the broken VM")
 	}
 }
 
