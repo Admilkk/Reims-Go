@@ -36,18 +36,22 @@ func (c *Client) LockCoWImages(ctx context.Context) (func(), error) {
 // LockDiskForWrite holds the CoW lock until the caller finishes the disk
 // operation. When diskPath is empty, it looks up the VM only if clones exist.
 func (c *Client) LockDiskForWrite(ctx context.Context, vmName, diskPath string) (func(), error) {
+	return c.lockCoWBacking(ctx, vmName, diskPath, false)
+}
+
+func (c *Client) lockCoWBacking(ctx context.Context, vmName, diskPath string, deleting bool) (func(), error) {
 	release, err := c.LockCoWImages(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.checkCoWBackingDisk(ctx, vmName, diskPath); err != nil {
+	if err := c.checkCoWBackingDisk(ctx, vmName, diskPath, deleting); err != nil {
 		release()
 		return nil, err
 	}
 	return release, nil
 }
 
-func (c *Client) checkCoWBackingDisk(ctx context.Context, vmName, diskPath string) error {
+func (c *Client) checkCoWBackingDisk(ctx context.Context, vmName, diskPath string, deleting bool) error {
 	if c.imagesDir == "" {
 		return nil
 	}
@@ -56,6 +60,8 @@ func (c *Client) checkCoWBackingDisk(ctx context.Context, vmName, diskPath strin
 		return fmt.Errorf("list CoW disks: %w", err)
 	}
 	var basePath string
+	var vmDir string
+	var resolvedDir string
 	var baseInfo os.FileInfo
 	for _, entry := range entries {
 		name := strings.ToLower(entry.Name())
@@ -73,24 +79,33 @@ func (c *Client) checkCoWBackingDisk(ctx context.Context, vmName, diskPath strin
 		if !hasBacking {
 			continue
 		}
-		if basePath == "" {
+		if basePath == "" && vmDir == "" {
 			if diskPath == "" {
-				detail, err := c.Show(ctx, vmName)
-				if err != nil {
-					return err
+				detail, showErr := c.Show(ctx, vmName)
+				if showErr != nil && !deleting {
+					return showErr
 				}
 				diskPath = detail.DiskPath()
 			}
-			if diskPath == "" {
-				return fmt.Errorf("cannot determine the disk for %s", vmName)
-			}
-			basePath, err = filepath.Abs(diskPath)
-			if err != nil {
-				return err
-			}
-			baseInfo, err = os.Stat(basePath)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+			if diskPath == "" && deleting {
+				// reims-ctl can remove the registered directory even if vm.toml cannot be read.
+				vmDir, err = c.registeredVMDirectory(ctx, vmName)
+				if err != nil {
+					return err
+				}
+				resolvedDir, _ = filepath.EvalSymlinks(vmDir)
+			} else {
+				if diskPath == "" {
+					return fmt.Errorf("cannot determine the disk for %s", vmName)
+				}
+				basePath, err = filepath.Abs(diskPath)
+				if err != nil {
+					return err
+				}
+				baseInfo, err = os.Stat(basePath)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
 			}
 		}
 		parentPath, err := filepath.Abs(parent)
@@ -98,16 +113,44 @@ func (c *Client) checkCoWBackingDisk(ctx context.Context, vmName, diskPath strin
 			return err
 		}
 		same := basePath == parentPath || (runtime.GOOS == "windows" && strings.EqualFold(basePath, parentPath))
-		if !same && baseInfo != nil {
+		if vmDir != "" {
+			same = pathInDirectory(vmDir, parentPath)
+			if !same && resolvedDir != "" {
+				if resolvedParent, err := filepath.EvalSymlinks(parentPath); err == nil {
+					same = pathInDirectory(resolvedDir, resolvedParent)
+				}
+			}
+		} else if !same && baseInfo != nil {
 			if parentInfo, err := os.Stat(parentPath); err == nil {
 				same = os.SameFile(baseInfo, parentInfo)
 			}
 		}
 		if same {
 			cloneName := entry.Name()[len(cowImagePrefix) : len(entry.Name())-len(cowImageSuffix)]
+			if vmDir != "" {
+				basePath = parentPath
+			}
 			return i18n.NewCodedError(c.Locale, "E_COW_BACKING_IN_USE", "err.clone.backing_in_use",
 				i18n.Vars{"clone": cloneName}, fmt.Errorf("backing disk %s is used by %s", basePath, overlay))
 		}
 	}
 	return nil
+}
+
+func (c *Client) registeredVMDirectory(ctx context.Context, name string) (string, error) {
+	vms, err := c.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, vm := range vms {
+		if vm.Name == name && vm.Dir != "" {
+			return filepath.Abs(vm.Dir)
+		}
+	}
+	return "", fmt.Errorf("cannot determine the registered directory for %s", name)
+}
+
+func pathInDirectory(dir, path string) bool {
+	relative, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(relative)
 }

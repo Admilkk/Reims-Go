@@ -839,7 +839,7 @@ func BuildDeleteArgs(name string, keepFiles bool) []string {
 
 func (c *Client) Delete(ctx context.Context, name string, keepFiles bool, stdout, stderr io.Writer) error {
 	if !keepFiles {
-		release, err := c.LockDiskForWrite(ctx, name, "")
+		release, err := c.lockCoWBacking(ctx, name, "", true)
 		if err != nil {
 			return err
 		}

@@ -277,7 +277,7 @@ func (a *App) DeleteVMWithDriver(driverID, name string, keepFiles bool) error {
 		}
 		return a.deleteVMLegacy(name, keepFiles)
 	}
-	_, vm, err := svc.Resolve(context.Background(), driverID, name)
+	_, vm, err := svc.ResolveForDelete(context.Background(), driverID, name)
 	if err != nil {
 		return err
 	}
