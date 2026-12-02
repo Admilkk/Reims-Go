@@ -243,3 +243,109 @@ func TestScanArchiveSignedOfficialTrust(t *testing.T) {
 		t.Fatalf("expected official passing report, got passed=%v trust=%s hard=%+v", rep.Passed, rep.Trust, rep.HardFindings)
 	}
 }
+
+func TestCheckCSSAgainstContractIgnoresCommentsStringsAndURLs(t *testing.T) {
+	contract := plugin.UIContract{
+		UIAPI:  "1.0.0",
+		Parts:  []string{"rg-p-shell"},
+		Tokens: []string{"--surface-sidebar"},
+	}
+	cleanCSS := `
+/* layer.background handled by studio.js — var(--not-a-real-token) */
+.rg-p-shell {
+  background-color: var(--surface-sidebar);
+  background-image: url(assets/bg.png);
+}
+.rg-p-shell::after {
+  content: "v1.0.beta\\\r\n.continued-string-class";
+  background: url("assets/overlay.webp");
+}
+`
+	if issues := plugin.CheckCSSAgainstContract(cleanCSS, contract); len(issues) != 0 {
+		t.Fatalf("expected no issues on clean CSS with comments/urls/strings, got: %v", issues)
+	}
+	dirtyCSS := cleanCSS + "\n.non-contract-class { color: var(--unknown-token); }\n"
+	issues := plugin.CheckCSSAgainstContract(dirtyCSS, contract)
+	if len(issues) != 2 {
+		t.Fatalf("expected 2 issues on real violations, got: %v", issues)
+	}
+}
+
+func TestSHA256SumsRejectsDuplicateAndBackslashAndManifestRejectsPaddedVersion(t *testing.T) {
+	// ValidateManifest rejects surrounding whitespace in version.
+	if err := plugin.ValidateManifest(plugin.Manifest{
+		Schema:  1,
+		ID:      "test.theme.ver",
+		Version: " 1.0.0 ",
+		Name:    plugin.LocalizedText{EnUS: "Ver"},
+	}, "0.2.11", false); err == nil {
+		t.Fatal("expected whitespace-padded manifest version to be rejected")
+	}
+
+	// Duplicate SHA256SUMS lines and backslash separators must be rejected.
+	dir := t.TempDir()
+	man, _ := json.Marshal(plugin.Manifest{
+		Schema:  1,
+		ID:      "test.theme.sums",
+		Version: "1.0.0",
+		Name:    plugin.LocalizedText{EnUS: "Sums"},
+	})
+	_ = os.WriteFile(filepath.Join(dir, "plugin.json"), man, 0o644)
+	h := sha256HexBytes(man)
+
+	_ = os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(h+"  plugin.json\n"+h+"  plugin.json\n"), 0o644)
+	if rep := plugin.ScanDirectory(dir, "0.2.11", plugin.ScanOptions{RequireChecksums: true}); !rep.HardBlocked {
+		t.Fatal("expected duplicate SHA256SUMS entry to be hard-blocked")
+	}
+
+	_ = os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(h+"  sub\\plugin.json\n"), 0o644)
+	if rep := plugin.ScanDirectory(dir, "0.2.11", plugin.ScanOptions{RequireChecksums: true}); !rep.HardBlocked {
+		t.Fatal("expected backslash path in SHA256SUMS to be hard-blocked")
+	}
+}
+
+func TestSHA256SumsSupportsFilenamesWithSpacesAndTruthfulUIScriptCopy(t *testing.T) {
+	man, _ := json.Marshal(plugin.Manifest{
+		Schema:      1,
+		ID:          "test.theme.spaces",
+		Version:     "1.0.0",
+		Name:        plugin.LocalizedText{ZhCN: "空格资源主题", EnUS: "Spaced Asset Theme"},
+		Publisher:   "tester",
+		License:     "MIT",
+		Permissions: []string{"ui:script"},
+		Contributes: plugin.Contributes{
+			Themes: []plugin.ThemeContribution{{
+				ID:         "test.theme.spaces",
+				Name:       plugin.LocalizedText{EnUS: "Spaced"},
+				Stylesheet: "theme.css",
+				UIScript:   "studio.js",
+			}},
+		},
+	})
+	zipPath := makePluginZip(t, map[string][]byte{
+		"plugin.json":             man,
+		"theme.css":               []byte(".rg-p-shell { background-image: url(\"assets/my wallpaper.png\"); }"),
+		"studio.js":               []byte("sdk.on('view.changed', () => {});"),
+		"assets/my wallpaper.png": []byte("png-bytes"),
+	}, nil, false)
+
+	rep, err := plugin.ScanArchive(zipPath, t.TempDir(), "0.2.11", plugin.ScanOptions{RequireChecksums: true})
+	if err != nil {
+		t.Fatalf("ScanArchive: %v", err)
+	}
+	if rep.HardBlocked || !rep.Passed {
+		t.Fatalf("expected spaced asset package to pass checksum & scan, hard=%+v", rep.HardFindings)
+	}
+	var uiScriptCap *plugin.CapabilityItem
+	for i := range rep.Capabilities {
+		if rep.Capabilities[i].ID == "ui:script" {
+			uiScriptCap = &rep.Capabilities[i]
+		}
+	}
+	if uiScriptCap == nil {
+		t.Fatalf("expected ui:script capability item, got %+v", rep.Capabilities)
+	}
+	if strings.Contains(uiScriptCap.Summary.ZhCN, "受限主题沙盒") || strings.Contains(uiScriptCap.Summary.EnUS, "inside the theme sandbox") {
+		t.Fatalf("ui:script copy must not falsely claim theme sandbox: %+v", uiScriptCap.Summary)
+	}
+}

@@ -47,6 +47,7 @@
   "pluginPanelsSection": "插件面板",
   "pluginApproveTitle": "高危权限确认",
   "pluginApproveL3Warn": "此插件为原生可执行程序（L3 Sidecar），能够以当前 Windows 账户身份执行任意操作",
+  "pluginApproveUIScriptWarn": "此插件包含交互界面脚本（ui:script），会在主窗口界面中运行并可访问页面内容，启用前务必核对来源与脚本 SHA-256",
   "pluginPublisherLicense": "发布者 / 许可",
   "pluginEntryPath": "入口路径",
   "pluginRequestedPerms": "请求权限",

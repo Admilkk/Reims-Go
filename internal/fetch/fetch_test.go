@@ -10,8 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Nwflower/reims-go/internal/downloader"
 )
 
 func sum(b []byte) string {
@@ -95,3 +98,91 @@ func TestResumeDiscardsMismatch(t *testing.T) {
 }
 
 var timeZero = time.Time{}
+
+type spyDownloader struct {
+	called atomic.Int32
+}
+
+func (s *spyDownloader) ID() string { return "test.spy" }
+
+func (s *spyDownloader) Download(_ context.Context, _ downloader.Request, _ func(downloader.Progress)) error {
+	s.called.Add(1)
+	return nil
+}
+
+func TestResumeDirectBypassesDownloaderAndEnforcesMaxBytesAndStall(t *testing.T) {
+	spy := &spyDownloader{}
+	SetDefaultDownloader(func() downloader.Provider { return spy })
+	t.Cleanup(func() { SetDefaultDownloader(nil) })
+
+	// 1. Streaming response with unknown declared size (size=0) exceeding MaxBytes must abort early and delete .part.
+	bigBody := []byte(strings.Repeat("x", 4096))
+	stallRelease := make(chan struct{})
+	t.Cleanup(func() { close(stallRelease) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/chunked-big":
+			fl, _ := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			for i := 0; i < len(bigBody); i += 64 {
+				_, _ = w.Write(bigBody[i : i+64])
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+		case "/content-length-big":
+			w.Header().Set("Content-Length", "4096")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bigBody)
+		case "/stall":
+			fl, _ := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("partial"))
+			if fl != nil {
+				fl.Flush()
+			}
+			select {
+			case <-stallRelease:
+			case <-r.Context().Done():
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	chunkedFinal := filepath.Join(dir, "chunked.zip")
+	if _, err := ResumeDirect(context.Background(), srv.Client(), srv.URL+"/chunked-big", chunkedFinal, 0, sum(bigBody), nil, ResumeOptions{
+		MaxBytes: 256,
+	}); err == nil || !strings.Contains(err.Error(), "exceeds 256 byte limit") {
+		t.Fatalf("expected MaxBytes error on chunked body, got: %v", err)
+	}
+	if _, err := os.Stat(chunkedFinal + ".part"); !os.IsNotExist(err) {
+		t.Fatal("oversized .part must be deleted")
+	}
+
+	clFinal := filepath.Join(dir, "cl.zip")
+	if _, err := ResumeDirect(context.Background(), srv.Client(), srv.URL+"/content-length-big", clFinal, 0, sum(bigBody), nil, ResumeOptions{
+		MaxBytes: 256,
+	}); err == nil || !strings.Contains(err.Error(), "exceeds 256 byte limit") {
+		t.Fatalf("expected Content-Length MaxBytes error, got: %v", err)
+	}
+
+	// 2. Stalled stream aborts within StallTimeout instead of hanging indefinitely.
+	stallFinal := filepath.Join(dir, "stall.zip")
+	started := time.Now()
+	if _, err := ResumeDirect(context.Background(), srv.Client(), srv.URL+"/stall", stallFinal, 0, sum([]byte("x")), nil, ResumeOptions{
+		MaxBytes:     4096,
+		StallTimeout: 150 * time.Millisecond,
+	}); err == nil || !strings.Contains(err.Error(), "stalled") {
+		t.Fatalf("expected stall timeout error, got: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("stall timeout took too long: %s", elapsed)
+	}
+
+	if spy.called.Load() != 0 {
+		t.Fatalf("ResumeDirect must bypass activeDownloader, got %d calls", spy.called.Load())
+	}
+}

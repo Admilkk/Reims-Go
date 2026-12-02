@@ -3,6 +3,7 @@ import { AppWindow, Camera, CopyPlus, Cpu, Download, FolderOpen, Info, Maximize2
 import React, { useRef } from 'react'
 import { I18nKey, localeDir, t } from '../i18n'
 import { Locale, VMListItem } from '../types'
+import { hasVisibleDialog } from '../lib/dialogState'
 import { vmRefKey } from '../lib/vmRef'
 import { IconButton, StatusShape, Tip, statusKind } from '../ui/controls'
 import { VersionArt } from '../macos/VersionArt'
@@ -162,7 +163,7 @@ export const Sidebar: React.FC<Props> = ({
                     onCloseAutoFocus={(e) => {
                       if (
                         ctxOpenedByPointerRef.current
-                        || document.querySelector('[role="dialog"], [role="alertdialog"]')
+                        || hasVisibleDialog()
                       ) {
                         e.preventDefault()
                       }

@@ -1,0 +1,7 @@
+{
+  "group": "security",
+  "order": 0,
+  "authors": ["Dnyo666"],
+  "zh": "为 `ui:script` 交互主题补齐脚本 SHA-256 哈希锚定与高危审批详情（从 `v0.2.11` 升级后已启用的 `ui:script` 主题首次启动需重新确认一次），并为插件市场下载加固直连防 HTTPS 降级、体积硬上限、慢流超时、版本路径校验及陈旧缓存信任降级一致性。 [#93](https://github.com/Nwflower/Reims-Go/issues/93)",
+  "en": "Enforce script SHA-256 hash pinning and full high-risk approval disclosure for `ui:script` interactive themes (existing `v0.2.11` `ui:script` themes require one-time re-approval on first startup), and harden plugin market downloads with direct HTTPS-only redirects, hard size caps, stall timeouts, version path validation, and stale-cache trust parity. [#93](https://github.com/Nwflower/Reims-Go/issues/93)"
+}

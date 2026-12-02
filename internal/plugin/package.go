@@ -140,6 +140,9 @@ func ValidateManifest(m Manifest, hostVersion string, isBuiltinOrBundled bool) e
 	if !isBuiltinOrBundled && strings.HasPrefix(m.ID, "builtin.") {
 		return fmt.Errorf("plugin id %q uses reserved builtin. namespace", m.ID)
 	}
+	if m.Version == "" || strings.TrimSpace(m.Version) != m.Version {
+		return fmt.Errorf("invalid plugin version %q: must not contain surrounding whitespace", m.Version)
+	}
 	if _, err := ParseSemVer(m.Version); err != nil {
 		return fmt.Errorf("invalid plugin version %q: %w", m.Version, err)
 	}
@@ -152,33 +155,8 @@ func ValidateManifest(m Manifest, hostVersion string, isBuiltinOrBundled bool) e
 	if bad := ForbiddenPermissions(m.Permissions); len(bad) > 0 {
 		return fmt.Errorf("plugin requests forbidden or unknown permissions: %s", strings.Join(bad, ", "))
 	}
-	if reqAPI := strings.TrimSpace(m.Engines.PluginAPI); reqAPI != "" {
-		if !MatchesRange(PluginAPIVersion, reqAPI) {
-			return fmt.Errorf("incompatible pluginApi: plugin requires %s, host provides %s", reqAPI, PluginAPIVersion)
-		}
-	}
-	if reqUI := strings.TrimSpace(m.Engines.UIAPI); reqUI != "" {
-		if !MatchesRange(UIAPIVersion, reqUI) {
-			return fmt.Errorf("incompatible uiApi: plugin requires %s, host provides %s", reqUI, UIAPIVersion)
-		}
-	}
-	if reqHost := strings.TrimSpace(m.Engines.ReimsGo); reqHost != "" && hostVersion != "" && hostVersion != "dev" {
-		if !MatchesRange(hostVersion, reqHost) {
-			return fmt.Errorf("incompatible reims-go version: plugin requires %s, host is %s", reqHost, hostVersion)
-		}
-	}
-	if len(m.Platforms) > 0 {
-		curPlat := currentPlatformTag()
-		matched := false
-		for _, p := range m.Platforms {
-			if strings.EqualFold(p, curPlat) || p == "*" || strings.EqualFold(p, "any") {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return fmt.Errorf("plugin does not support platform %s (supported: %s)", curPlat, strings.Join(m.Platforms, ", "))
-		}
+	if compat, reason := checkHostCompatibility(m.Platforms, m.Engines, hostVersion); !compat {
+		return errors.New(reason)
 	}
 	if len(m.Contributes.Runtimes) > 0 {
 		if m.Provenance == nil || strings.TrimSpace(m.Provenance.SourcePackage) == "" || strings.TrimSpace(m.License) == "" {
@@ -623,25 +601,10 @@ func InstallArchive(layout PluginsLayout, archivePath string, opts PackageInstal
 		trust = opts.IndexTrust
 	}
 
-	// Validate entry file existence and compute entry hash for high-risk display.
-	entryRel := m.Entry.Sidecar
-	if entryRel == "" {
-		entryRel = m.Entry.UIScript
-	}
-	if entryRel == "" {
-		entryRel = m.Entry.Script
-	}
-	var entryHash string
-	if entryRel != "" {
-		entryFull, err := safeJoin(stageDir, entryRel)
-		if err != nil {
-			return nil, fmt.Errorf("invalid entry path %q: %w", entryRel, err)
-		}
-		h, err := fileSHA256Hex(entryFull)
-		if err != nil {
-			return nil, fmt.Errorf("entry file %q missing: %w", entryRel, err)
-		}
-		entryHash = h
+	// Validate entry file(s) existence and compute entry hash for high-risk display and approval pinning.
+	entryRel, _, entryHash, err := resolveManifestEntry(m, stageDir, true)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := validateDiskContributions(m, stageDir); err != nil {
@@ -720,9 +683,209 @@ var (
 	reCSSVar   = regexp.MustCompile(`var\(\s*(--[a-zA-Z0-9_-]+)`)
 )
 
+// matchesCurrentPlatform reports whether platforms includes the current host
+// platform (accepting both "windows-x64" and "windows/amd64" forms as well as
+// "*" and "any", case-insensitively). An empty slice matches all platforms.
+func matchesCurrentPlatform(platforms []string) bool {
+	if len(platforms) == 0 {
+		return true
+	}
+	curTag := currentPlatformTag()
+	curPair := runtime.GOOS + "/" + runtime.GOARCH
+	for _, p := range platforms {
+		p = strings.TrimSpace(p)
+		if p == "*" || strings.EqualFold(p, "any") || strings.EqualFold(p, curTag) || strings.EqualFold(p, curPair) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkHostCompatibility is the shared platform and engines gate used by both
+// market pre-download checks and manifest installation validation.
+func checkHostCompatibility(platforms []string, engines Engines, hostVersion string) (bool, string) {
+	if !matchesCurrentPlatform(platforms) {
+		return false, fmt.Sprintf("platform %s not supported (requires %s)", currentPlatformTag(), strings.Join(platforms, ", "))
+	}
+	if reqAPI := strings.TrimSpace(engines.PluginAPI); reqAPI != "" && !MatchesRange(PluginAPIVersion, reqAPI) {
+		return false, fmt.Sprintf("incompatible pluginApi: requires %s (host has %s)", reqAPI, PluginAPIVersion)
+	}
+	if reqUI := strings.TrimSpace(engines.UIAPI); reqUI != "" && !MatchesRange(UIAPIVersion, reqUI) {
+		return false, fmt.Sprintf("incompatible uiApi: requires %s (host has %s)", reqUI, UIAPIVersion)
+	}
+	if reqBridge := strings.TrimSpace(engines.BridgeAPI); reqBridge != "" && !MatchesRange(BridgeAPIVersion, reqBridge) {
+		return false, fmt.Sprintf("incompatible bridgeApi: requires %s (host has %s)", reqBridge, BridgeAPIVersion)
+	}
+	if reqHost := strings.TrimSpace(engines.ReimsGo); reqHost != "" && hostVersion != "" && hostVersion != "dev" && !MatchesRange(hostVersion, reqHost) {
+		return false, fmt.Sprintf("incompatible reims-go: requires %s (host has %s)", reqHost, hostVersion)
+	}
+	return true, ""
+}
+
+// collectApprovalEntryPaths returns the primary executable/script entry path
+// (preserving Sidecar first for L3 activation) and all deduplicated executable
+// or UI script entry paths that must be covered by approval hash pinning.
+func collectApprovalEntryPaths(m Manifest) (primary string, all []string) {
+	seen := map[string]bool{}
+	add := func(rel string) {
+		rel = normalizeRel(rel)
+		if rel == "" || seen[rel] {
+			return
+		}
+		seen[rel] = true
+		if primary == "" {
+			primary = rel
+		}
+		all = append(all, rel)
+	}
+	add(m.Entry.Sidecar)
+	add(m.Entry.Script)
+	for _, p := range collectUIScriptPaths(m) {
+		add(p)
+	}
+	return primary, all
+}
+
+// resolveManifestEntry resolves the primary entry file path and computes the
+// approval SHA-256 digest covering all executable / UI script entries.
+// For a single entry file, the digest is the raw file SHA-256 (matching L3
+// sidecar hashes and sha256sum output). For multiple entries, it computes a
+// deterministic composite SHA-256 over sorted "<rel>:<hex>\n" lines.
+func resolveManifestEntry(m Manifest, rootDir string, requireFiles bool) (primaryRel, primaryAbs, entryHash string, err error) {
+	primaryRel, allRels := collectApprovalEntryPaths(m)
+	if len(allRels) == 0 {
+		return "", "", "", nil
+	}
+	primaryAbs, err = safeJoin(rootDir, primaryRel)
+	if err != nil {
+		return "", "", "", fmt.Errorf("invalid entry path %q: %w", primaryRel, err)
+	}
+	if len(allRels) == 1 {
+		h, hErr := fileSHA256Hex(primaryAbs)
+		if hErr != nil {
+			if requireFiles {
+				return "", "", "", fmt.Errorf("entry file %q missing: %w", primaryRel, hErr)
+			}
+			return primaryRel, primaryAbs, "", nil
+		}
+		return primaryRel, primaryAbs, h, nil
+	}
+	sorted := append([]string(nil), allRels...)
+	sort.Strings(sorted)
+	agg := sha256.New()
+	for _, rel := range sorted {
+		full, jErr := safeJoin(rootDir, rel)
+		if jErr != nil {
+			return "", "", "", fmt.Errorf("invalid entry path %q: %w", rel, jErr)
+		}
+		h, hErr := fileSHA256Hex(full)
+		if hErr != nil {
+			if requireFiles {
+				return "", "", "", fmt.Errorf("entry file %q missing: %w", rel, hErr)
+			}
+			return primaryRel, primaryAbs, "", nil
+		}
+		_, _ = fmt.Fprintf(agg, "%s:%s\n", rel, h)
+	}
+	return primaryRel, primaryAbs, hex.EncodeToString(agg.Sum(nil)), nil
+}
+
+// stripCSSNonCode replaces CSS comments, quoted strings, and url(...) arguments
+// with spaces so contract selector/variable regexes never match inside comments
+// or asset filenames (such as /* studio.js */ or url(assets/bg.png)).
+func stripCSSNonCode(css string) string {
+	var b strings.Builder
+	b.Grow(len(css))
+	n := len(css)
+	for i := 0; i < n; {
+		// CSS block comment /* ... */
+		if i+1 < n && css[i] == '/' && css[i+1] == '*' {
+			end := strings.Index(css[i+2:], "*/")
+			b.WriteByte(' ')
+			if end < 0 {
+				break
+			}
+			i += 2 + end + 2
+			continue
+		}
+		// Quoted string literal
+		if css[i] == '"' || css[i] == '\'' {
+			q := css[i]
+			i++
+			b.WriteByte(' ')
+			for i < n {
+				if css[i] == '\\' && i+1 < n {
+					if css[i+1] == '\r' && i+2 < n && css[i+2] == '\n' {
+						i += 3
+						continue
+					}
+					i += 2
+					continue
+				}
+				if css[i] == q || css[i] == '\n' || css[i] == '\r' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// url(...) function (case-insensitive, not part of a longer identifier)
+		if i+4 <= n && strings.EqualFold(css[i:i+4], "url(") && (i == 0 || !isCSSIdentChar(css[i-1])) {
+			b.WriteString("url()")
+			i += 4
+			for i < n {
+				if i+1 < n && css[i] == '/' && css[i+1] == '*' {
+					end := strings.Index(css[i+2:], "*/")
+					if end < 0 {
+						i = n
+						break
+					}
+					i += 2 + end + 2
+					continue
+				}
+				if css[i] == '"' || css[i] == '\'' {
+					q := css[i]
+					i++
+					for i < n {
+						if css[i] == '\\' && i+1 < n {
+							if css[i+1] == '\r' && i+2 < n && css[i+2] == '\n' {
+								i += 3
+								continue
+							}
+							i += 2
+							continue
+						}
+						if css[i] == q || css[i] == '\n' || css[i] == '\r' {
+							i++
+							break
+						}
+						i++
+					}
+					continue
+				}
+				if css[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if css[i] == ')' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		b.WriteByte(css[i])
+		i++
+	}
+	return b.String()
+}
+
 // CheckCSSAgainstContract verifies that a theme stylesheet only references
 // contract part classes (`rg-p-*`) and contract design tokens (§5.1).
 func CheckCSSAgainstContract(css string, contract UIContract) []string {
+	cleaned := stripCSSNonCode(css)
 	partSet := make(map[string]bool, len(contract.Parts))
 	for _, p := range contract.Parts {
 		partSet[p] = true
@@ -737,7 +900,7 @@ func CheckCSSAgainstContract(css string, contract UIContract) []string {
 	}
 	var issues []string
 	seen := map[string]bool{}
-	for _, m := range reCSSClass.FindAllStringSubmatch(css, -1) {
+	for _, m := range reCSSClass.FindAllStringSubmatch(cleaned, -1) {
 		cls := m[1]
 		if !partSet[cls] && !seen["cls:"+cls] {
 			seen["cls:"+cls] = true
@@ -748,7 +911,7 @@ func CheckCSSAgainstContract(css string, contract UIContract) []string {
 			}
 		}
 	}
-	for _, m := range reCSSVar.FindAllStringSubmatch(css, -1) {
+	for _, m := range reCSSVar.FindAllStringSubmatch(cleaned, -1) {
 		v := m[1]
 		if !tokenSet[v] && !strings.HasPrefix(v, "--theme-") && !seen["var:"+v] {
 			seen["var:"+v] = true
@@ -759,6 +922,8 @@ func CheckCSSAgainstContract(css string, contract UIContract) []string {
 	return issues
 }
 
+const maxPluginArchiveBytes = int64(512 << 20)
+
 func extractPluginZip(archivePath, destDir string) error {
 	r, err := zip.OpenReader(archivePath)
 	if err != nil {
@@ -768,7 +933,7 @@ func extractPluginZip(archivePath, destDir string) error {
 	const (
 		maxZipFiles      = 2048
 		maxZipFileBytes  = int64(256 << 20)
-		maxZipTotalBytes = int64(512 << 20)
+		maxZipTotalBytes = maxPluginArchiveBytes
 	)
 	if len(r.File) > maxZipFiles {
 		return fmt.Errorf("plugin zip exceeds maximum file count (%d)", maxZipFiles)
@@ -848,17 +1013,36 @@ func checkMarketRedlines(root string) error {
 
 func verifyDirSHA256Sums(root string, sumsRaw []byte) error {
 	expected := make(map[string]string)
-	for _, line := range strings.Split(string(sumsRaw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	for _, rawLine := range strings.Split(string(sumsRaw), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			return fmt.Errorf("malformed SHA256SUMS line: %q", line)
+		if len(trimmed) < 66 {
+			return fmt.Errorf("malformed SHA256SUMS line: %q", strings.TrimSpace(line))
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(fields[1], "./"))
-		expected[rel] = strings.ToLower(fields[0])
+		hashHex := strings.ToLower(trimmed[:64])
+		if _, err := hex.DecodeString(hashHex); err != nil {
+			return fmt.Errorf("malformed SHA256SUMS line: %q", strings.TrimSpace(line))
+		}
+		rest := trimmed[64:]
+		switch {
+		case strings.HasPrefix(rest, "  "), strings.HasPrefix(rest, " *"):
+			rest = rest[2:]
+		case strings.HasPrefix(rest, " "), strings.HasPrefix(rest, "\t"):
+			rest = rest[1:]
+		default:
+			return fmt.Errorf("malformed SHA256SUMS line: %q", strings.TrimSpace(line))
+		}
+		if rest == "" || strings.ContainsRune(rest, '\\') {
+			return fmt.Errorf("malformed SHA256SUMS line: %q", strings.TrimSpace(line))
+		}
+		rel := strings.TrimPrefix(rest, "./")
+		if _, dup := expected[rel]; dup {
+			return fmt.Errorf("duplicate SHA256SUMS entry: %s", rel)
+		}
+		expected[rel] = hashHex
 	}
 	if len(expected) == 0 {
 		return errors.New("SHA256SUMS is empty")

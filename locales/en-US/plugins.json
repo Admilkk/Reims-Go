@@ -47,6 +47,7 @@
   "pluginPanelsSection": "Plugin panels",
   "pluginApproveTitle": "Approve high-risk permissions",
   "pluginApproveL3Warn": "This plugin runs native code (L3 Sidecar) and can perform arbitrary actions as your Windows user",
+  "pluginApproveUIScriptWarn": "This plugin runs an interactive script (ui:script) inside the main window with full access to the interface; verify its source and SHA-256 before enabling",
   "pluginPublisherLicense": "Publisher / License",
   "pluginEntryPath": "Entry path",
   "pluginRequestedPerms": "Requested permissions",

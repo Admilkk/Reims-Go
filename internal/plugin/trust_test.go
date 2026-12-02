@@ -115,16 +115,64 @@ func TestStaleIndexDoesNotVouch(t *testing.T) {
 		URLs: []string{srv.URL + "/index.json"}, CacheTTL: time.Minute,
 		AllowInsecureLocalhost: true, FirstParty: true,
 	}
-	// Seed the disk cache, then point a fresh client at a dead index URL: the
-	// package still downloads, but only the stale cache lists it.
+	// Seed the disk cache, then test cold disk-cache Peek and post-failure
+	// stale consistency: neither cold disk cache nor a failed refresh may ever
+	// claim official trust or silently rebound to fresh within the cache TTL.
 	plugin.NewMarketClient(opts).Browse(context.Background(), nil, plugin.MarketBrowseOptions{})
 	opts.URLs = []string{srv.URL + "/missing-index.json"}
-	info, err := plugin.NewMarketClient(opts).InstallFromMarket(context.Background(), mgr, id, plugin.MarketInstallOptions{})
+	staleClient := plugin.NewMarketClient(opts)
+
+	// Cold disk cache Peek (before network fetch in this session) must not vouch.
+	if coldPeek := staleClient.Peek(nil, plugin.MarketBrowseOptions{}); len(coldPeek.Items) != 1 || coldPeek.Items[0].Entry.Trust != plugin.TrustCommunity {
+		t.Fatalf("cold disk-cache Peek must show community trust, got items=%+v", coldPeek.Items)
+	}
+
+	browse := staleClient.Browse(context.Background(), nil, plugin.MarketBrowseOptions{})
+	if !browse.Stale || browse.FetchError == "" || len(browse.Items) != 1 || browse.Items[0].Entry.Trust != plugin.TrustCommunity {
+		t.Fatalf("stale browse must show community trust, got stale=%v err=%q items=%+v", browse.Stale, browse.FetchError, browse.Items)
+	}
+	// Follow-up non-forced Browse within TTL (e.g. search/category filter) must stay stale + community.
+	followUp := staleClient.Browse(context.Background(), nil, plugin.MarketBrowseOptions{Query: id})
+	if !followUp.Stale || followUp.FetchError == "" || len(followUp.Items) != 1 || followUp.Items[0].Entry.Trust != plugin.TrustCommunity {
+		t.Fatalf("follow-up Browse after failure must stay stale/community, got stale=%v err=%q items=%+v", followUp.Stale, followUp.FetchError, followUp.Items)
+	}
+	if peek := staleClient.Peek(nil, plugin.MarketBrowseOptions{}); !peek.Stale || len(peek.Items) != 1 || peek.Items[0].Entry.Trust != plugin.TrustCommunity {
+		t.Fatalf("peek after stale browse must keep community trust, got stale=%v items=%+v", peek.Stale, peek.Items)
+	}
+	info, err := staleClient.InstallFromMarket(context.Background(), mgr, id, plugin.MarketInstallOptions{})
 	if err != nil {
 		t.Fatalf("install: %v", err)
 	}
 	if info.Trust != plugin.TrustCommunity {
 		t.Fatalf("install from stale cache trust = %q, want community", info.Trust)
+	}
+
+	// Online success followed by a failed force-refresh must also stay stale/community on subsequent Browse.
+	var failRemote bool
+	var switchSrv *httptest.Server
+	_, indexFn := marketFixture(t, id, plugin.TrustOfficial, nil)
+	switchSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failRemote {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(indexFn())
+	}))
+	t.Cleanup(switchSrv.Close)
+	liveClient := plugin.NewMarketClient(plugin.MarketClientOptions{
+		Layout: mgr.Layout(), HostVersion: "0.2.10",
+		URLs: []string{switchSrv.URL + "/index.json"}, CacheTTL: time.Minute,
+		AllowInsecureLocalhost: true, FirstParty: true,
+	})
+	if okRes := liveClient.Browse(context.Background(), nil, plugin.MarketBrowseOptions{}); okRes.Stale || okRes.Items[0].Entry.Trust != plugin.TrustOfficial {
+		t.Fatalf("initial live browse want official/fresh, got stale=%v trust=%q", okRes.Stale, okRes.Items[0].Entry.Trust)
+	}
+	failRemote = true
+	if failRes := liveClient.Browse(context.Background(), nil, plugin.MarketBrowseOptions{ForceRefresh: true}); !failRes.Stale || failRes.Items[0].Entry.Trust != plugin.TrustCommunity {
+		t.Fatalf("failed force-refresh want stale/community, got stale=%v trust=%q", failRes.Stale, failRes.Items[0].Entry.Trust)
+	}
+	if afterFail := liveClient.Browse(context.Background(), nil, plugin.MarketBrowseOptions{}); !afterFail.Stale || afterFail.Items[0].Entry.Trust != plugin.TrustCommunity {
+		t.Fatalf("non-forced Browse after failed refresh rebounded: stale=%v trust=%q", afterFail.Stale, afterFail.Items[0].Entry.Trust)
 	}
 }
 
