@@ -101,7 +101,7 @@
   "diagHighMemWarn": "Host memory is {pct}% used; the VM may stutter",
   "diagAhciUpgradeHint": "The system disk still uses SATA; NVMe is faster",
   "cloneTitle": "Derive CoW clone from “{name}”",
-  "cloneDesc": "Makes an instant copy-on-write clone that takes almost no space and leaves the original untouched",
+  "cloneDesc": "The clone shares the source disk to save space. Remove that dependency before starting the source VM or changing its disk",
   "cloneNameLabel": "New VM name",
   "cloneConfirm": "Create clone",
   "typeClipboard": "Send clipboard to VM",

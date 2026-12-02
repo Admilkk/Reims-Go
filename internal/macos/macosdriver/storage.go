@@ -18,25 +18,6 @@ import (
 var _ driver.SnapshotDriver = (*ReimsMacOSDriver)(nil)
 var _ driver.DiskDriver = (*ReimsMacOSDriver)(nil)
 
-func resolveVMDiskPath(d reims.VMDetail) string {
-	raw := strings.TrimSpace(d.Disk)
-	if idx := strings.Index(raw, " ("); idx > 0 {
-		raw = strings.TrimSpace(raw[:idx])
-	}
-	if raw != "" {
-		if filepath.IsAbs(raw) {
-			return raw
-		}
-		if d.Directory != "" {
-			return filepath.Join(d.Directory, raw)
-		}
-	}
-	if d.Directory != "" {
-		return filepath.Join(d.Directory, "disk.qcow2")
-	}
-	return ""
-}
-
 func vmRunning(ctx context.Context, c *reims.Client, name string, d reims.VMDetail) bool {
 	if d.State == "running" {
 		return true
@@ -60,7 +41,7 @@ func (d *ReimsMacOSDriver) ListSnapshots(ctx context.Context, name string) ([]dr
 	if err != nil {
 		return nil, err
 	}
-	diskPath := resolveVMDiskPath(det)
+	diskPath := det.DiskPath()
 	if diskPath == "" || !strings.EqualFold(filepath.Ext(diskPath), ".qcow2") {
 		return nil, nil
 	}
@@ -101,12 +82,19 @@ func (d *ReimsMacOSDriver) RunSnapshot(ctx context.Context, name, operation, sna
 	if reims.HasSuspendState(det.Directory) {
 		return i18n.NewCodedError(c.Locale, "E_SNAPSHOT_VM_SUSPENDED", "err.suspend.action_blocked", i18n.Vars{"name": name}, nil)
 	}
-	diskPath := resolveVMDiskPath(det)
+	diskPath := det.DiskPath()
 	if diskPath == "" {
 		return fmt.Errorf("VM %s has no disk path", name)
 	}
 	if !strings.EqualFold(filepath.Ext(diskPath), ".qcow2") {
 		return fmt.Errorf("restore points require a qcow2 disk")
+	}
+	if operation == "restore" {
+		releaseDisk, err := c.LockDiskForWrite(ctx, name, diskPath)
+		if err != nil {
+			return err
+		}
+		defer releaseDisk()
 	}
 	cfg := d.getConfig()
 	return reims.RunDiskSnapshot(ctx, active.QemuImgPath(), rt.BuildChildEnv(&cfg, active), flag, clean, diskPath)
@@ -128,10 +116,15 @@ func (d *ReimsMacOSDriver) ResizeDisk(ctx context.Context, name, newSize string,
 	if reims.HasSuspendState(det.Directory) {
 		return driver.DiskResizeResult{}, i18n.NewCodedError(c.Locale, "E_RESIZE_VM_SUSPENDED", "err.suspend.action_blocked", i18n.Vars{"name": name}, nil)
 	}
-	diskPath := resolveVMDiskPath(det)
+	diskPath := det.DiskPath()
 	if diskPath == "" {
 		return driver.DiskResizeResult{}, fmt.Errorf("VM %s has no disk path", name)
 	}
+	releaseDisk, err := c.LockDiskForWrite(ctx, name, diskPath)
+	if err != nil {
+		return driver.DiskResizeResult{}, err
+	}
+	defer releaseDisk()
 	cfg := d.getConfig()
 	res, err := reims.ResizeDisk(ctx, active.QemuImgPath(), rt.BuildChildEnv(&cfg, active), diskPath, newSize, stdout, stderr)
 	if err != nil {
@@ -164,10 +157,15 @@ func (d *ReimsMacOSDriver) compactDiskWithOptions(ctx context.Context, name stri
 	if reims.HasSuspendState(det.Directory) {
 		return driver.DiskCompactResult{}, i18n.NewCodedError(c.Locale, "E_COMPACT_VM_SUSPENDED", "err.suspend.action_blocked", i18n.Vars{"name": name}, nil)
 	}
-	diskPath := resolveVMDiskPath(det)
+	diskPath := det.DiskPath()
 	if diskPath == "" {
 		return driver.DiskCompactResult{}, fmt.Errorf("VM %s has no disk path", name)
 	}
+	releaseDisk, err := c.LockDiskForWrite(ctx, name, diskPath)
+	if err != nil {
+		return driver.DiskCompactResult{}, err
+	}
+	defer releaseDisk()
 	cfg := d.getConfig()
 	res, err := reims.CompactDiskWithOptions(ctx, active.QemuImgPath(), rt.BuildChildEnv(&cfg, active), diskPath, opts, stdout, stderr)
 	if err != nil {

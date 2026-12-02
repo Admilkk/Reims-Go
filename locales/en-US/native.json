@@ -933,6 +933,12 @@
       "path"
     ]
   },
+  "err.clone.backing_in_use": {
+    "message": "The CoW clone “{clone}” still depends on this disk. Remove that dependency to continue",
+    "$params": [
+      "clone"
+    ]
+  },
   "err.snapshot.vm_running": {
     "message": "Stop “{name}” before creating, restoring or deleting a restore point",
     "$params": [

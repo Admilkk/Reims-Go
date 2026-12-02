@@ -933,6 +933,12 @@
       "path"
     ]
   },
+  "err.clone.backing_in_use": {
+    "message": "CoW 副本「{clone}」仍依赖此磁盘，解除依赖后才能继续",
+    "$params": [
+      "clone"
+    ]
+  },
   "err.snapshot.vm_running": {
     "message": "请先停止「{name}」再创建、回滚或删除恢复点",
     "$params": [

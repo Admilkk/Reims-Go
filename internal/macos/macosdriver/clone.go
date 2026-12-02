@@ -53,6 +53,15 @@ func (d *ReimsMacOSDriver) CloneCoW(ctx context.Context, sourceName, cloneName s
 		return err
 	}
 	defer release()
+	releaseImages, err := c.LockCoWImages(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseImages()
+	src, err = c.Show(ctx, sourceName)
+	if err != nil {
+		return err
+	}
 	if vmRunning(ctx, c, sourceName, src) {
 		return fmt.Errorf("stop %s before cloning it", sourceName)
 	}
@@ -62,7 +71,7 @@ func (d *ReimsMacOSDriver) CloneCoW(ctx context.Context, sourceName, cloneName s
 	if src.HasInstaller {
 		return fmt.Errorf("exit recovery mode before cloning %s", sourceName)
 	}
-	srcDisk := resolveVMDiskPath(src)
+	srcDisk := src.DiskPath()
 	if srcDisk == "" {
 		return fmt.Errorf("VM %s has no disk path", sourceName)
 	}
@@ -82,9 +91,11 @@ func (d *ReimsMacOSDriver) CloneCoW(ctx context.Context, sourceName, cloneName s
 			}
 		}
 	}
-	overlayPath := filepath.Join(cfg.ImagesDir(), fmt.Sprintf("cow-%s.qcow2", cloneName))
-	if _, err := os.Stat(overlayPath); err == nil {
+	overlayPath := c.CoWImagePath(cloneName)
+	if _, err := os.Lstat(overlayPath); err == nil {
 		return fmt.Errorf("clone overlay already exists: %s", overlayPath)
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	env := rt.BuildChildEnv(&cfg, active)
 	_, _ = fmt.Fprintf(stdout, "Creating CoW overlay for %s backed by %s...\n", cloneName, filepath.Base(srcDisk))

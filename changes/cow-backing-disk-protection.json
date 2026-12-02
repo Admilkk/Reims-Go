@@ -1,0 +1,7 @@
+{
+  "group": "fixes",
+  "order": 0,
+  "authors": ["Admilkk"],
+  "zh": "保护 CoW 副本依赖的父磁盘，解除依赖前拦截源虚拟机启动、还原和磁盘改写。",
+  "en": "Protect disks used by CoW clones by blocking source VM startup, snapshot restore, and disk changes until the dependency is removed."
+}

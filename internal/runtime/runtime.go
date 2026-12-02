@@ -3,6 +3,7 @@ package runtime
 import (
 	"archive/tar"
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Nwflower/reims-go/internal/config"
 	"github.com/Nwflower/reims-go/internal/fetch"
+	"github.com/Nwflower/reims-go/internal/filelock"
 	"github.com/Nwflower/reims-go/internal/host"
 	"github.com/klauspost/compress/zstd"
 )
@@ -230,6 +232,14 @@ func Remove(cfg *config.Config, commit string) (*Installed, error) {
 	if want == "" {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, commit)
 	}
+	if _, err := os.Stat(cfg.RuntimesDir()); errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, want)
+	}
+	release, err := lockRuntimeDirectories(cfg.RuntimesDir())
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	list, err := List(cfg)
 	if err != nil {
 		return nil, err
@@ -415,9 +425,13 @@ func InstallFromArchive(cfg *config.Config, archivePath string) (*Installed, err
 		}
 		finalDir = filepath.Join(kindDir, m.Commit)
 	}
-	_ = os.RemoveAll(finalDir)
-	if err := os.Rename(bundleDir, finalDir); err != nil {
-		return nil, fmt.Errorf("activate runtime dir: %w", err)
+	release, err := lockRuntimeDirectories(cfg.RuntimesDir())
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if err := replaceRuntimeDirectory(bundleDir, finalDir); err != nil {
+		return nil, err
 	}
 	return &Installed{
 		Kind:     kind,
@@ -427,6 +441,57 @@ func InstallFromArchive(cfg *config.Config, archivePath string) (*Installed, err
 		Manifest: m,
 		Spec:     spec,
 	}, nil
+}
+
+func lockRuntimeDirectories(runtimesDir string) (func(), error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return filelock.Acquire(ctx, filepath.Join(runtimesDir, ".reims-go-runtime.lock"), 0)
+}
+
+// replaceRuntimeDirectory publishes an already verified bundle. The caller
+// holds the runtime directory lock. List ignores the backup's .tmp suffix.
+func replaceRuntimeDirectory(bundleDir, finalDir string) error {
+	backupDir := finalDir + ".replace.tmp"
+	_, finalErr := os.Lstat(finalDir)
+	hadRuntime := finalErr == nil
+	if !hadRuntime && !errors.Is(finalErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect installed runtime: %w", finalErr)
+	}
+
+	if _, err := os.Lstat(backupDir); err == nil {
+		if hadRuntime {
+			if err := os.RemoveAll(backupDir); err != nil {
+				return fmt.Errorf("clean previous runtime backup: %w", err)
+			}
+		} else {
+			if err := os.Rename(backupDir, finalDir); err != nil {
+				return fmt.Errorf("recover previous runtime from %s: %w", backupDir, err)
+			}
+			hadRuntime = true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect runtime backup: %w", err)
+	}
+
+	if hadRuntime {
+		if err := os.Rename(finalDir, backupDir); err != nil {
+			return fmt.Errorf("%w: move installed runtime to backup: %w", ErrRuntimeInUse, err)
+		}
+	}
+	if err := os.Rename(bundleDir, finalDir); err != nil {
+		activateErr := fmt.Errorf("activate runtime dir: %w", err)
+		if hadRuntime {
+			if restoreErr := os.Rename(backupDir, finalDir); restoreErr != nil {
+				return errors.Join(activateErr, fmt.Errorf("restore previous runtime from %s: %w", backupDir, restoreErr))
+			}
+		}
+		return activateErr
+	}
+	if hadRuntime {
+		_ = os.RemoveAll(backupDir)
+	}
+	return nil
 }
 
 // isSafeRuntimeSegment guards filepath.Join + os.RemoveAll against manifest

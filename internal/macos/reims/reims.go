@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -26,20 +27,42 @@ type Client struct {
 	Env    []string
 	Locale i18n.Locale
 
+	imagesDir string
 	probeGPUs func() []host.GPUInfo
 	statFile  func(string) (os.FileInfo, error)
 }
 
 func NewClient(cfg *config.Config, installed rt.Installed) *Client {
-	var loc i18n.Locale
-	if cfg != nil {
-		loc = cfg.Locale
-	}
-	return &Client{
+	c := &Client{
 		Binary: installed.ReimsCtlPath(),
 		Env:    rt.BuildChildEnv(cfg, installed),
-		Locale: loc,
 	}
+	if cfg != nil {
+		c.Locale = cfg.Locale
+		if cfg.DataRoot != "" {
+			c.imagesDir = cfg.ImagesDir()
+		}
+	}
+	return c
+}
+
+// DiskPath resolves the system disk path returned by reims-ctl show.
+func (d VMDetail) DiskPath() string {
+	raw := strings.TrimSpace(d.Disk)
+	if idx := strings.LastIndex(raw, " ("); idx > 0 && strings.HasSuffix(raw, ")") {
+		raw = strings.TrimSpace(raw[:idx])
+	}
+	raw = config.ExpandHomePath(raw)
+	if filepath.IsAbs(raw) {
+		return raw
+	}
+	if d.Directory == "" {
+		return ""
+	}
+	if raw == "" {
+		raw = "disk.qcow2"
+	}
+	return filepath.Join(d.Directory, raw)
 }
 
 type VMListItem = driver.VMListItem
@@ -742,6 +765,13 @@ func (c *Client) Create(ctx context.Context, o CreateOpts, stdout, stderr io.Wri
 	if err != nil {
 		return err
 	}
+	if o.Start && o.Disk != "" && o.DiskMode == "in-place" {
+		release, err := c.LockDiskForWrite(ctx, o.Name, o.Disk)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	return c.run(ctx, stdout, stderr, args...)
 }
 
@@ -754,6 +784,11 @@ func (c *Client) Set(ctx context.Context, o SetOpts, stdout, stderr io.Writer) e
 }
 
 func (c *Client) Start(ctx context.Context, name string, stdout, stderr io.Writer) error {
+	release, err := c.LockDiskForWrite(ctx, name, "")
+	if err != nil {
+		return err
+	}
+	defer release()
 	return c.run(ctx, stdout, stderr, "start", name)
 }
 
@@ -803,5 +838,12 @@ func BuildDeleteArgs(name string, keepFiles bool) []string {
 }
 
 func (c *Client) Delete(ctx context.Context, name string, keepFiles bool, stdout, stderr io.Writer) error {
+	if !keepFiles {
+		release, err := c.LockDiskForWrite(ctx, name, "")
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	return c.run(ctx, stdout, stderr, BuildDeleteArgs(name, keepFiles)...)
 }

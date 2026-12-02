@@ -101,7 +101,7 @@
   "diagHighMemWarn": "宿主内存已用 {pct}%，虚拟机可能会卡顿",
   "diagAhciUpgradeHint": "系统盘还是 SATA，改成 NVMe 读写更快",
   "cloneTitle": "从「{name}」派生 CoW 副本",
-  "cloneDesc": "用写时复制瞬间创建副本，几乎不占空间，原虚拟机不受影响",
+  "cloneDesc": "副本共享源磁盘以节省空间，解除依赖前无法启动源虚拟机或改写源磁盘",
   "cloneNameLabel": "新虚拟机名称",
   "cloneConfirm": "立即派生",
   "typeClipboard": "粘贴剪贴板到虚拟机",

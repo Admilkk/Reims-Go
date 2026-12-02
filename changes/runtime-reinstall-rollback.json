@@ -1,0 +1,7 @@
+{
+  "group": "fixes",
+  "order": 0,
+  "authors": ["Admilkk"],
+  "zh": "重新导入同版本运行时失败时保留旧运行时，避免被占用的 Windows 文件导致已安装的运行时缺失。",
+  "en": "Preserve the existing runtime when reimporting the same version fails, including when Windows has files open."
+}

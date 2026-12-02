@@ -112,7 +112,7 @@ func InspectQCOW2BackingDepth(path string) (depth int, broken bool) {
 		}
 		visited[norm] = struct{}{}
 
-		backing, hasBacking, err := readQCOW2BackingPath(cur)
+		backing, hasBacking, err := ReadQCOW2BackingPath(cur)
 		if err != nil {
 			if depth > 0 {
 				return depth, true
@@ -123,19 +123,17 @@ func InspectQCOW2BackingDepth(path string) (depth int, broken bool) {
 			return depth, false
 		}
 		depth++
-		next := backing
-		if !filepath.IsAbs(next) {
-			next = filepath.Join(filepath.Dir(cur), next)
-		}
-		if _, err := os.Stat(next); err != nil {
+		if _, err := os.Stat(backing); err != nil {
 			return depth, true
 		}
-		cur = next
+		cur = backing
 	}
 	return depth, true
 }
 
-func readQCOW2BackingPath(path string) (string, bool, error) {
+// ReadQCOW2BackingPath reads the immediate backing file from a qcow2 header.
+// Relative backing paths are resolved from the directory containing the image.
+func ReadQCOW2BackingPath(path string) (string, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", false, err
@@ -164,7 +162,11 @@ func readQCOW2BackingPath(path string) (string, bool, error) {
 	if _, err := f.ReadAt(buf, int64(off)); err != nil {
 		return "", true, err
 	}
-	return strings.TrimSpace(string(buf)), true, nil
+	backing := strings.TrimSpace(string(buf))
+	if !filepath.IsAbs(backing) {
+		backing = filepath.Join(filepath.Dir(path), backing)
+	}
+	return backing, true, nil
 }
 
 // InspectVMDiskChains scans VM directories under dataRoot and reports any

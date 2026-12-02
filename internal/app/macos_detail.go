@@ -3,32 +3,11 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
-	"strings"
 
 	"github.com/Nwflower/reims-go/internal/driver"
 	"github.com/Nwflower/reims-go/internal/macos/reims"
 	"github.com/Nwflower/reims-go/internal/vmstart"
 )
-
-func resolveVMDiskPath(d reims.VMDetail) string {
-	raw := strings.TrimSpace(d.Disk)
-	if idx := strings.Index(raw, " ("); idx > 0 {
-		raw = strings.TrimSpace(raw[:idx])
-	}
-	if raw != "" {
-		if filepath.IsAbs(raw) {
-			return raw
-		}
-		if d.Directory != "" {
-			return filepath.Join(d.Directory, raw)
-		}
-	}
-	if d.Directory != "" {
-		return filepath.Join(d.Directory, "disk.qcow2")
-	}
-	return ""
-}
 
 // macOSDetailFromVMInfo is the native UI adapter for the built-in macOS driver.
 func macOSDetailFromVMInfo(vm driver.VMInfo) (reims.VMDetail, error) {
@@ -48,7 +27,7 @@ func vmInfoFromMacOSDetail(detail reims.VMDetail) driver.VMInfo {
 	raw, _ := json.Marshal(detail)
 	var data map[string]any
 	_ = json.Unmarshal(raw, &data)
-	return driver.VMInfo{Name: detail.Name, DriverID: driver.BuiltinReimsMacOSDriverID, State: detail.State, CPUs: detail.CPUs, Memory: detail.Memory, DiskSummary: detail.Disk, DiskPath: resolveVMDiskPath(detail), Directory: detail.Directory, Network: detail.Network, SSHPort: detail.SSHPort, DriverData: data}
+	return driver.VMInfo{Name: detail.Name, DriverID: driver.BuiltinReimsMacOSDriverID, State: detail.State, CPUs: detail.CPUs, Memory: detail.Memory, DiskSummary: detail.Disk, DiskPath: detail.DiskPath(), Directory: detail.Directory, Network: detail.Network, SSHPort: detail.SSHPort, DriverData: data}
 }
 
 func (a *App) getVMDetailLegacy(name string, epoch uint64) (reims.VMDetail, error) {

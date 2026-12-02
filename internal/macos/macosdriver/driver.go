@@ -152,7 +152,7 @@ func (d *ReimsMacOSDriver) Show(ctx context.Context, name string) (driver.VMInfo
 		CPUs:         det.CPUs,
 		Memory:       det.Memory,
 		DiskSummary:  det.Disk,
-		DiskPath:     resolveVMDiskPath(det),
+		DiskPath:     det.DiskPath(),
 		Directory:    det.Directory,
 		Network:      det.Network,
 		SSHPort:      det.SSHPort,
